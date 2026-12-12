@@ -13,7 +13,7 @@ file and can open any file from any device.
 - **Original quality, byte for byte.** Never compress or transcode. Every transfer is verified with BLAKE3.
 - **Offline-aware.** Files on an offline device stay listed, marked unavailable. Work for an offline device (e.g. deletes) is queued and applied when it reconnects.
 - **The coordinator never stores or relays file contents.** It holds metadata only: accounts, devices, the file index, presence, tickets, queued work.
-- **The user's own platform limits are stated honestly.** iOS cannot run a background server, so files on an iPhone are reachable only while the app is open there.
+- **The user's own platform limits are stated honestly.** For example: the iPhone is a browser client only, and the cloud pauses while the coordinator's device is off.
 
 ## Architecture
 
@@ -24,6 +24,24 @@ file and can open any file from any device.
 - `scripts/demo.sh`: human-readable end-to-end demo with three simulated devices.
 
 Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/api/files/{id}/download`), then talks directly to the storage device, which redeems the ticket with the coordinator before moving any bytes. Uploads are reserve → stream and verify → commit. Moves (`relocations.rs`) queue a fetch job for the target device, which pulls the file from the source with a ticket, verifies it, then completes the move; completing switches the file's home and queues a delete for the old copy in one transaction. A device deletes local bytes only when the coordinator definitely refused (4xx), never on a network error: the request may have gone through. Every minute each device reports its stored files (`inventory.rs`): files it should have but doesn't become `missing` (and `available` again if they reappear); files it has that the library doesn't expect are set aside in `orphaned/` for 7 days, never deleted outright. The node holds its storage lock from the scan until it has acted on the answer.
+
+## Decisions (agreed with the user)
+
+- **Device arrangement:**
+  - **Windows laptop:** desktop app, storage node, **the coordinator**, and the gateway that serves the iPhone's web client.
+  - **Android phone (vivo):** Android app and storage node, running as a foreground service; guide the user through vivo's background and battery settings.
+  - **iPhone:** a web client in Safari only. **No native iOS app**, and the iPhone stores no files.
+- **The laptop is the only coordinator** (single source of truth). Multiple or consensus coordinators are rejected: with two storing devices a majority needs both, and independent writers would break the one-copy guarantees. Instead, other devices keep working while the coordinator is off:
+  1. apps keep a local copy of the library (Phase 3);
+  2. devices read files from each other without the coordinator, using Phase 2 device identities (Phase 3);
+  3. changes made while it is off are queued and applied when it returns (Phase 4).
+- **The coordinator database must be backed up** to the other storage nodes before real data is trusted to it (Phase 3). Keep an export/import path so the coordinator can be moved to another device later.
+- **Zero cost, private use:**
+  - free and open-source technology only;
+  - no app stores, paid developer accounts, paid hosting, paid cloud storage or Mac rental;
+  - apps are shared as installer and APK files;
+  - remote access uses iroh (free relays) and, for the iPhone, Tailscale's free plan.
+- **Open:** the framework for the Windows and Android apps. Tauri 2 with one web UI shared with the iPhone client is recommended; Flutter is the alternative.
 
 ## Working rules
 
@@ -43,6 +61,6 @@ Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/a
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, demo | done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage (inventory); account security (sessions, logout, password change, login rate limits); migrations, test harness, CI | done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; resumable chunked transfers | |
-| 3 | Flutter apps (Android, iOS, Windows, macOS, Linux) with a Rust core; Android foreground-service node; thumbnails | |
-| 4 | Encryption at rest; queued uploads to offline devices | |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; device identities; resumable chunked transfers; HTTPS for the coordinator | next |
+| 3 | Windows desktop app (node, coordinator and gateway in the background, starts with Windows); Android app (foreground-service node); iPhone web client in Safari via the laptop's gateway; thumbnails; QR pairing; coordinator database backups; local library copy and reads without the coordinator | |
+| 4 | Encryption at rest; queued uploads to offline devices; changes made while the coordinator is off, applied when it returns | |

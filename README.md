@@ -93,7 +93,7 @@ devices going offline mid-move, corrupt or missing files, races, and password gu
 Devices currently reach each other over HTTP. This works on the same Wi-Fi, or anywhere
 if your devices share a private network such as [Tailscale](https://tailscale.com)
 (encrypted, free for personal use). On Android, run the node inside
-[Termux](https://termux.dev). iPhones join natively once the app exists (Phase 3).
+[Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
 
 ```bash
 cargo build --release
@@ -181,13 +181,14 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | next |
-| 3 | Apps: Flutter UI for Android, iOS, Windows, macOS and Linux with a Rust core; Android foreground-service node; thumbnails | |
-| 4 | Encryption at rest, queued uploads to offline devices, background sync on iOS where possible | |
-| later | Optional replication, sharing links, web client | |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | |
+| 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
+| later | Optional replication, sharing links | |
 
-**Known platform limit:** iOS doesn't let apps run background servers, so files stored on an
-iPhone are reachable only while the PocketCloud app is open there. Android and computers serve
-files in the background.
+**Planned setup:** the Windows laptop runs the coordinator, so PocketCloud is fully available
+while the laptop is on; other devices keep browsing and reading what they can reach while it is off.
+The iPhone is a browser client and stores no files. Everything is free and self-hosted: no app
+stores, no paid services. The apps are shared as installer files.
 
 ## License
 
