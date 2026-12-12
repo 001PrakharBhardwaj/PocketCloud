@@ -114,6 +114,10 @@ pub(crate) async fn issue_ticket(
 }
 
 /// Step 1 of an upload: check the chosen device and folder, reserve space, issue a ticket.
+///
+/// Asking again for the same file (same name, folder, size, content and device)
+/// while an earlier upload of it is unfinished continues that upload: the
+/// device keeps the bytes it already has, and the client sends the rest.
 pub(crate) async fn create_upload(
     State(st): State<AppState>,
     user: UserCtx,
@@ -136,47 +140,77 @@ pub(crate) async fn create_upload(
             device.name
         )));
     }
-    if req.size > device.free_bytes {
-        return Err(AppError::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            format!(
-                "not enough space on '{}': the file needs {}, but only {} is free for PocketCloud",
-                device.name,
-                human_bytes(req.size),
-                human_bytes(device.free_bytes)
-            ),
-        ));
-    }
 
-    let file_id = Uuid::new_v4().to_string();
+    let now = now_secs();
     let mut tx = crate::write_tx(&st.pool).await?;
     let (node_id, node_addr) = device_address(&mut tx, &device.id, &device.name).await?;
     check_folder(&mut tx, &user.user_id, &req.folder_id).await?;
-    ensure_name_free(&mut tx, &user.user_id, &req.folder_id, &req.name, None, None).await?;
-    let inserted = sqlx::query(
-        "INSERT INTO files (id, user_id, name, size, blake3, host_device_id, state, folder_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+    let earlier: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM files
+         WHERE user_id = ? AND folder_id IS ? AND name = ? AND size = ? AND blake3 = ?
+           AND host_device_id = ? AND state = 'pending'",
     )
-    .bind(&file_id)
     .bind(&user.user_id)
+    .bind(&req.folder_id)
     .bind(&req.name)
     .bind(req.size as i64)
     .bind(&req.blake3)
     .bind(&device.id)
-    .bind(&req.folder_id)
-    .bind(now_secs())
-    .execute(&mut *tx)
-    .await;
-    match inserted {
-        Err(e) if is_unique_violation(&e) => {
-            return Err(AppError::conflict(format!(
-                "there's already a file named '{}' in that folder",
-                req.name
-            )))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let file_id = match earlier {
+        Some((file_id,)) => {
+            // Its space is already reserved.
+            sqlx::query("UPDATE files SET touched_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(&file_id)
+                .execute(&mut *tx)
+                .await?;
+            file_id
         }
-        Err(e) => return Err(e.into()),
-        Ok(_) => {}
-    }
+        None => {
+            if req.size > device.free_bytes {
+                return Err(AppError::new(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    format!(
+                        "not enough space on '{}': the file needs {}, but only {} is free for PocketCloud",
+                        device.name,
+                        human_bytes(req.size),
+                        human_bytes(device.free_bytes)
+                    ),
+                ));
+            }
+            ensure_name_free(&mut tx, &user.user_id, &req.folder_id, &req.name, None, None).await?;
+            let file_id = Uuid::new_v4().to_string();
+            let inserted = sqlx::query(
+                "INSERT INTO files (id, user_id, name, size, blake3, host_device_id, state, folder_id,
+                                    created_at, touched_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+            )
+            .bind(&file_id)
+            .bind(&user.user_id)
+            .bind(&req.name)
+            .bind(req.size as i64)
+            .bind(&req.blake3)
+            .bind(&device.id)
+            .bind(&req.folder_id)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await;
+            match inserted {
+                Err(e) if is_unique_violation(&e) => {
+                    return Err(AppError::conflict(format!(
+                        "there's already a file named '{}' in that folder",
+                        req.name
+                    )))
+                }
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
+            file_id
+        }
+    };
     tx.commit().await?;
 
     let ticket = issue_ticket(
@@ -398,6 +432,9 @@ pub(crate) async fn redeem_ticket(
     let Some((file_id, kind, size, blake3, state, host)) = row else {
         return Err(AppError::forbidden("ticket is invalid or expired"));
     };
+    if kind == "upload" {
+        touch_transfers(&st.pool, &device.device_id, std::slice::from_ref(&file_id)).await?;
+    }
     // The file must still be in the state the ticket was issued for, on this device.
     let kind = match (kind.as_str(), state.as_str()) {
         ("upload", "pending") if host == device.device_id => TicketKind::Upload,
@@ -412,13 +449,45 @@ pub(crate) async fn redeem_ticket(
     }))
 }
 
+/// Record activity on the unfinished uploads and moves of these files that are
+/// arriving on `device_id`, so they don't time out while bytes still flow.
+pub(crate) async fn touch_transfers(
+    pool: &SqlitePool,
+    device_id: &str,
+    file_ids: &[String],
+) -> AppResult<()> {
+    let ids = serde_json::to_string(file_ids).map_err(anyhow::Error::from)?;
+    let now = now_secs();
+    sqlx::query(
+        "UPDATE files SET touched_at = ?
+         WHERE host_device_id = ? AND state = 'pending' AND id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(now)
+    .bind(device_id)
+    .bind(&ids)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE relocations SET touched_at = ?
+         WHERE target_device_id = ? AND state = 'pending' AND file_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(now)
+    .bind(device_id)
+    .bind(&ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// An unfinished upload with no activity for this long is abandoned.
+pub const ABANDON_UPLOAD_AFTER_SECS: i64 = 24 * 3600;
+
 /// Periodic housekeeping: drop expired tickets and abandoned uploads.
 pub async fn janitor(st: AppState) {
-    const ABANDON_AFTER_SECS: i64 = 2 * UPLOAD_TICKET_SECS;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         let now = now_secs();
-        if let Err(e) = janitor_pass(&st.pool, now, ABANDON_AFTER_SECS).await {
+        if let Err(e) = housekeeping(&st.pool, now).await {
             tracing::warn!("housekeeping failed: {e}");
         }
         let expired = sqlx::query("DELETE FROM sessions WHERE last_used_at < ?")
@@ -431,15 +500,17 @@ pub async fn janitor(st: AppState) {
     }
 }
 
-async fn janitor_pass(pool: &SqlitePool, now: i64, abandon_after: i64) -> AppResult<()> {
+/// One round of housekeeping as of `now`: time out stalled moves, drop expired
+/// tickets, abandon stalled uploads. Public so tests can run it at chosen times.
+pub async fn housekeeping(pool: &SqlitePool, now: i64) -> AppResult<()> {
     super::relocations::expire(pool, now).await?;
     sqlx::query("DELETE FROM tickets WHERE expires_at <= ?")
         .bind(now)
         .execute(pool)
         .await?;
     let stale: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM files WHERE state = 'pending' AND created_at < ?")
-            .bind(now - abandon_after)
+        sqlx::query_as("SELECT id FROM files WHERE state = 'pending' AND MAX(created_at, touched_at) < ?")
+            .bind(now - ABANDON_UPLOAD_AFTER_SECS)
             .fetch_all(pool)
             .await?;
     for (file_id,) in stale {

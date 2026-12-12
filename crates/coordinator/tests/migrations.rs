@@ -46,6 +46,12 @@ async fn phase0_database_upgrades_with_data_intact() {
             ("f2".to_string(), "a.jpg (f2)".to_string(), 20, String::new()),
         ]
     );
+    // Activity starts from when each file was created.
+    let touched: Vec<(i64, i64)> = sqlx::query_as("SELECT created_at, touched_at FROM files ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(touched, vec![(1, 1), (2, 2)]);
     let device = sqlx::query("SELECT name, quota_bytes, node_id, node_addr FROM devices WHERE id = 'd1'")
         .fetch_one(&pool)
         .await

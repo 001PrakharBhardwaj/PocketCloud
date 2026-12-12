@@ -294,6 +294,9 @@ pub(crate) async fn heartbeat(
     if req.node_addr.len() > MAX_NODE_ADDR_BYTES {
         return Err(AppError::bad_request("network address description too long"));
     }
+    if req.receiving.len() > MAX_RECEIVING {
+        return Err(AppError::bad_request("too many files in progress"));
+    }
     // A device registered before identities existed adopts one on its first
     // heartbeat; after that, the identity can never change.
     let updated = sqlx::query(
@@ -323,6 +326,9 @@ pub(crate) async fn heartbeat(
             ))
         }
         Err(e) => return Err(e.into()),
+    }
+    if !req.receiving.is_empty() {
+        super::files::touch_transfers(&st.pool, &device.device_id, &req.receiving).await?;
     }
     let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, kind, file_id, relocation_id FROM pending_ops WHERE device_id = ? ORDER BY id",

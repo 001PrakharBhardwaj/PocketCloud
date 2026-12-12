@@ -20,6 +20,7 @@ async fn heartbeat(dev: &Device, node_id: &str, node_addr: &str) -> anyhow::Resu
                 node_id: node_id.into(),
                 node_addr: node_addr.into(),
                 disk_free_bytes: 1 << 30,
+                receiving: Vec::new(),
             },
         )
         .await

@@ -43,6 +43,12 @@ device keeps each file, and you can open any file from any device.
 
 **Downloading** works the same way in reverse. The downloading device verifies the hash too, so what you get is provably the original.
 
+**Interrupted transfers continue where they stopped.** If a connection drops (say, a phone
+switching from Wi-Fi to mobile data), PocketCloud tries again a few times, sending only what
+is still missing. If it still can't get through, run the same command again later: it carries
+on from the same place. An unfinished upload is only given up after a day without activity,
+and moves between devices keep retrying the same way.
+
 **Deleting** works even if the storage device is off. The file leaves the library immediately, and a delete is queued for the device. It removes the bytes on its next heartbeat after reconnecting.
 
 **Moving a file to another device** (`relocate photo.jpg --to laptop`) keeps exactly one copy at every step: the new device pulls the file directly from the old one, verifies it, and only then does the library switch over and the old copy get deleted. If anything fails along the way, the file simply stays where it was.
@@ -76,6 +82,7 @@ It verifies:
 - uploads to a chosen device, with exactly one copy
 - folders, and renaming or moving files without moving bytes
 - downloads that are byte-identical to the original
+- an interrupted download continuing where it stopped
 - quota enforcement
 - offline devices shown as unavailable
 - deletes queued while a device is offline and applied when it reconnects
@@ -83,10 +90,11 @@ It verifies:
 - moving a file between devices, and retiring a device after moving its files off
 - the health check (`status`)
 - changing the password: old sign-ins end, devices stay connected
-- forged or missing tickets refused
+- every device having its own network identity
 
 The full test suite (`cargo test --workspace`) also covers the failure cases:
-devices going offline mid-move, corrupt or missing files, races, and password guessing.
+devices going offline mid-move, lost connections, corrupt or missing files, forged or stolen
+tickets, races, and password guessing.
 
 ## Use it on your real devices
 
@@ -193,7 +201,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted device-to-device transfers and device identities done |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted device-to-device transfers, device identities and resumable transfers done |
 | 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |

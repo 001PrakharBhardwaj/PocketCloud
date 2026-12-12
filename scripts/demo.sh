@@ -83,6 +83,15 @@ step "The iPhone downloads the original photo straight from the Android phone"
 pc iphone get Photos/2026/goa-beach.jpg -o "$DEMO/files/holiday-from-iphone.jpg"
 cmp "$DEMO/files/holiday.jpg" "$DEMO/files/holiday-from-iphone.jpg" && pass "downloaded file is byte-for-byte identical" || fail "downloaded file is byte-for-byte identical"
 
+step "An interrupted download continues where it stopped"
+# Leave behind what an earlier, interrupted download had received: the first 8 MB.
+PHOTO_ID=$(ls "$DEMO/android/blobs")
+head -c $((8 * 1024 * 1024)) "$DEMO/files/holiday.jpg" >"$DEMO/files/.goa-beach.jpg.${PHOTO_ID:0:8}.pocketcloud-part"
+out=$(pc laptop get Photos/2026/goa-beach.jpg -o "$DEMO/files/goa-beach.jpg")
+echo "$out" | sed 's/^/   /'
+echo "$out" | grep -q "continued from 8.0 MB" && pass "only the missing 12 MB was sent" || fail "download did not continue"
+cmp "$DEMO/files/holiday.jpg" "$DEMO/files/goa-beach.jpg" && pass "and the result is byte-for-byte identical" || fail "resumed download differs"
+
 step "Capacity is enforced: the iPhone only lends 5 MB"
 if out=$(pc laptop put "$DEMO/files/holiday.jpg" --to iphone 2>&1); then fail "upload should be refused"; fi
 echo "   $out"; pass "upload refused with a clear reason"

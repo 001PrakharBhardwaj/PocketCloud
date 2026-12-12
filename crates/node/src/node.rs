@@ -14,13 +14,13 @@ use anyhow::Context;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::Endpoint;
 use pocketcloud_proto::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
@@ -37,6 +37,11 @@ struct NodeState {
     arriving: std::sync::Mutex<HashSet<String>>,
     /// Limits how many files are pulled from other devices at once.
     fetch_slots: tokio::sync::Semaphore,
+    /// For moves whose fetch was interrupted (by relocation id): since when the
+    /// fetch has made no progress.
+    stalled: std::sync::Mutex<HashMap<String, Instant>>,
+    /// How long a move's fetch may go without progress before it fails.
+    fetch_patience: Duration,
     /// Set when the coordinator says this device is no longer part of the cloud.
     removed: AtomicBool,
     removed_signal: Notify,
@@ -95,6 +100,10 @@ pub struct NodeOptions {
     pub heartbeat_interval: Duration,
     /// How often to check stored files against the library (also done at start).
     pub inventory_interval: Duration,
+    /// A move whose fetch keeps being interrupted fails once it has made no
+    /// progress for this long. Until then it is retried with each heartbeat,
+    /// continuing from the bytes already received.
+    pub fetch_patience: Duration,
     /// Stops the node. If `None`, it runs until Ctrl-C or SIGTERM.
     pub shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
@@ -104,6 +113,7 @@ impl Default for NodeOptions {
         Self {
             heartbeat_interval: Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
             inventory_interval: Duration::from_secs(INVENTORY_INTERVAL_SECS),
+            fetch_patience: Duration::from_secs(10 * 60),
             shutdown: None,
         }
     }
@@ -134,6 +144,8 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         fetching: std::sync::Mutex::new(HashSet::new()),
         arriving: std::sync::Mutex::new(HashSet::new()),
         fetch_slots: tokio::sync::Semaphore::new(MAX_PARALLEL_FETCHES),
+        stalled: std::sync::Mutex::new(HashMap::new()),
+        fetch_patience: options.fetch_patience,
         removed: AtomicBool::new(false),
         removed_signal: Notify::new(),
         blobs: home.blobs(),
@@ -256,6 +268,10 @@ async fn heartbeat_loop(state: Arc<NodeState>, interval: Duration) {
 
 async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
     let disk_free_bytes = fs2::available_space(&state.blobs).unwrap_or(0);
+    let receiving: Vec<String> = {
+        let arriving = state.arriving.lock().unwrap();
+        arriving.iter().take(MAX_RECEIVING).cloned().collect()
+    };
     let resp: HeartbeatResponse = state
         .coordinator
         .post(
@@ -264,6 +280,7 @@ async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
                 node_id: state.endpoint.id().to_string(),
                 node_addr: transport::describe(&state.endpoint),
                 disk_free_bytes,
+                receiving,
             },
         )
         .await?;
@@ -429,6 +446,25 @@ enum FetchOutcome {
     RetryLater(String),
 }
 
+/// How many bytes of a file have arrived so far (0 if none).
+async fn partial_len(part: &std::path::Path) -> u64 {
+    tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0)
+}
+
+/// Remove what was received of a file whose move is over without success.
+async fn discard_partial(state: &NodeState, file_id: &str) {
+    let Ok(id) = checked_id(file_id) else { return };
+    // Skip it if a transfer of the same file is running: that one owns it.
+    let Ok(_arriving) = Arriving::claim(state, &id) else {
+        return;
+    };
+    match tokio::fs::remove_file(state.incoming.join(&id)).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(file_id = %id, "could not remove a partly received file: {e}"),
+    }
+}
+
 /// Start a fetch job in the background, unless it is already running.
 fn start_fetch(state: &Arc<NodeState>, op: PendingOp) {
     if !state.fetching.lock().unwrap().insert(op.id) {
@@ -441,6 +477,14 @@ fn start_fetch(state: &Arc<NodeState>, op: PendingOp) {
             Some(rid) => fetch_for_move(&state, rid, &op.file_id).await,
             None => FetchOutcome::NotActive,
         };
+        if !matches!(outcome, FetchOutcome::RetryLater(_)) {
+            if let Some(rid) = &op.relocation_id {
+                state.stalled.lock().unwrap().remove(rid);
+            }
+        }
+        if matches!(outcome, FetchOutcome::NotActive | FetchOutcome::Failed(_)) {
+            discard_partial(&state, &op.file_id).await;
+        }
         let finished = match outcome {
             FetchOutcome::Moved => {
                 tracing::info!(file_id = %op.file_id, "file moved to this device");
@@ -500,6 +544,8 @@ async fn fetch_for_move(state: &NodeState, relocation_id: &str, file_id: &str) -
         Err(e) => return FetchOutcome::RetryLater(e.1),
     };
     let part = state.incoming.join(&id);
+    let attempt_started = Instant::now();
+    let had = partial_len(&part).await;
     let fetched = transport::download(
         &state.endpoint,
         &source.node_id,
@@ -518,7 +564,24 @@ async fn fetch_for_move(state: &NodeState, relocation_id: &str, file_id: &str) -
         }
         Err(TransferError::Corrupt(message)) => return FetchOutcome::Failed(message),
         Err(TransferError::Interrupted(message)) => {
-            return FetchOutcome::Failed(format!("couldn't reach the device holding the file: {message}"))
+            // Keep what arrived and try again later, unless this has stopped
+            // getting anywhere.
+            let progressed = partial_len(&part).await > had;
+            let mut stalled = state.stalled.lock().unwrap();
+            let since = stalled
+                .entry(relocation_id.to_string())
+                .or_insert(attempt_started);
+            if progressed {
+                *since = Instant::now();
+            }
+            if since.elapsed() >= state.fetch_patience {
+                return FetchOutcome::Failed(format!(
+                    "couldn't reach the device holding the file: {message}"
+                ));
+            }
+            return FetchOutcome::RetryLater(format!(
+                "lost the connection to the device holding the file: {message}"
+            ));
         }
     }
 
@@ -643,6 +706,16 @@ async fn receive_file(
     let _arriving = Arriving::claim(state, &id)?;
 
     let part = state.incoming.join(&id);
+    let dest = state.blobs.join(&id);
+    {
+        // An earlier attempt stored the file but couldn't confirm it (the upload
+        // is still unfinished, or the ticket would have been refused): check it
+        // again instead of receiving it all again.
+        let _guard = state.storage.lock().await;
+        if !tokio::fs::try_exists(&part).await? && tokio::fs::try_exists(&dest).await? {
+            tokio::fs::rename(&dest, &part).await?;
+        }
+    }
     let (mut hasher, mut have) = transport::hash_prefix(&part).await?;
     if have > info.size {
         tokio::fs::remove_file(&part).await?;
@@ -702,7 +775,6 @@ async fn receive_file(
     }
 
     let _guard = state.storage.lock().await;
-    let dest = state.blobs.join(&id);
     if let Err(e) = tokio::fs::rename(&part, &dest).await {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(e.into());

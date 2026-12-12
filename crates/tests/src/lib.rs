@@ -136,6 +136,7 @@ impl Cloud {
             home,
             dir,
             inventory_interval: Duration::from_secs(3600),
+            fetch_patience: NodeOptions::default().fetch_patience,
             running: None,
             cloud_url: self.url.clone(),
         }
@@ -184,6 +185,8 @@ pub struct Device {
     /// How often the node checks its stored files. Long by default so tests that
     /// tamper with stored files aren't disturbed; storage tests shorten it.
     pub inventory_interval: Duration,
+    /// How long a move's fetch may go without progress before it fails.
+    pub fetch_patience: Duration,
     running: Option<(oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>)>,
 }
 
@@ -196,6 +199,7 @@ impl Device {
         let options = NodeOptions {
             heartbeat_interval: HEARTBEAT,
             inventory_interval: self.inventory_interval,
+            fetch_patience: self.fetch_patience,
             shutdown: Some(Box::pin(async {
                 let _ = stopped.await;
             })),
@@ -420,6 +424,7 @@ pub async fn beat(dev: &Device) -> Vec<PendingOp> {
                 node_id: transport::node_id_of(&key),
                 node_addr: String::new(),
                 disk_free_bytes: 1 << 40,
+                receiving: Vec::new(),
             },
         )
         .await

@@ -128,7 +128,14 @@ pub struct HeartbeatRequest {
     pub node_addr: String,
     /// Free space actually left on the device's disk.
     pub disk_free_bytes: u64,
+    /// Files (by id) the device is receiving right now. Keeps their uploads and
+    /// moves from timing out while the bytes are still flowing.
+    #[serde(default)]
+    pub receiving: Vec<String>,
 }
+
+/// At most this many files are listed in [`HeartbeatRequest::receiving`].
+pub const MAX_RECEIVING: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatResponse {

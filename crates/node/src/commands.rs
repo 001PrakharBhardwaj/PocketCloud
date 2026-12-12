@@ -2,11 +2,11 @@
 
 use crate::api::{self, Coordinator};
 use crate::config::{Config, DeviceConfig, Home};
-use crate::transport;
+use crate::transport::{self, TransferError};
 use anyhow::{bail, Context};
 use pocketcloud_proto::*;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
 /// Coordinator client acting as the signed-in user.
@@ -643,6 +643,9 @@ pub fn rate(bytes: u64, started: Instant) -> String {
 }
 
 /// Upload a file to the device the user picked, into a folder of the library.
+/// Upload a file to the chosen device. If the connection drops, it tries again,
+/// continuing from what the device already has; after the last attempt, running
+/// the same command again continues too.
 pub async fn put(
     home: &Home,
     path: PathBuf,
@@ -680,38 +683,119 @@ pub async fn put(
 
     let (size, hash) = hash_file(&path).await?;
     let endpoint = transport::client_endpoint(&config.network).await?;
-    let ticket: TransferTicket = api
-        .post(
-            "/api/uploads",
-            &CreateUploadRequest {
-                name: name.clone(),
-                size,
-                blake3: hash,
-                target_device_id: target.id.clone(),
-                folder_id,
-                client_node_id: endpoint.id().to_string(),
-            },
-        )
-        .await?;
-
-    println!(
-        "Uploading {lib_path} ({}) to '{}'...",
-        human_bytes(size),
-        ticket.device_name
-    );
-    let started = Instant::now();
-    let sent = transport::upload(&endpoint, &ticket, &path, size).await;
+    let request = CreateUploadRequest {
+        name,
+        size,
+        blake3: hash,
+        target_device_id: target.id.clone(),
+        folder_id,
+        client_node_id: endpoint.id().to_string(),
+    };
+    let result = upload_with_retries(&api, &endpoint, &path, &lib_path, &request).await;
     endpoint.close().await;
-    sent.map_err(|e| anyhow::anyhow!("couldn't upload to '{}': {e}", ticket.device_name))?;
-    println!(
-        "Stored '{lib_path}' on '{}' and verified ({}). id {}",
-        ticket.device_name,
-        rate(size, started),
-        &ticket.file_id[..8]
-    );
-    Ok(())
+    result
 }
 
+/// Attempts per transfer before giving up (each one continues where the last stopped).
+const TRANSFER_ATTEMPTS: u32 = 5;
+
+/// The wait after failed attempt `attempt` (1, 2, ...): 2, 4, 8, 16 seconds.
+/// Long enough in total for a device to notice that a broken connection is gone.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(1 << attempt.min(4))
+}
+
+async fn upload_with_retries(
+    api: &Coordinator,
+    endpoint: &iroh::Endpoint,
+    path: &Path,
+    lib_path: &str,
+    request: &CreateUploadRequest,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let mut earlier: Option<(String, String)> = None; // file id, device name
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        // The previous attempt may have finished even though its confirmation was lost.
+        if let Some((id, device)) = &earlier {
+            if is_available(api, id).await {
+                println!("Stored '{lib_path}' on '{device}' and verified. id {}", &id[..8]);
+                return Ok(());
+            }
+        }
+        // Asking again continues the same unfinished upload, with a fresh ticket
+        // and the device's current address.
+        let ticket: TransferTicket = api.post("/api/uploads", request).await?;
+        if earlier.is_none() {
+            println!(
+                "Uploading {lib_path} ({}) to '{}'...",
+                human_bytes(request.size),
+                ticket.device_name
+            );
+        }
+        earlier = Some((ticket.file_id.clone(), ticket.device_name.clone()));
+        let e = match transport::upload(endpoint, &ticket, path, request.size).await {
+            Ok(resumed) => {
+                println!(
+                    "Stored '{lib_path}' on '{}' and verified ({}{}). id {}",
+                    ticket.device_name,
+                    rate(request.size - resumed.min(request.size), started),
+                    continued_from(resumed),
+                    &ticket.file_id[..8]
+                );
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        // A 409 "already being received" right after an interruption: the device
+        // hasn't yet noticed that the broken connection is gone.
+        let busy = matches!(&e, TransferError::Refused { status: 409, message }
+            if message.contains("already being received"));
+        if !(e.is_retryable() || busy) {
+            bail!("couldn't upload to '{}': {e}", ticket.device_name);
+        }
+        if attempt == TRANSFER_ATTEMPTS {
+            bail!(
+                "couldn't upload to '{}': {e}. Run the same command again to continue where it stopped",
+                ticket.device_name
+            );
+        }
+        let wait = retry_delay(attempt);
+        println!("Connection lost ({e}); trying again in {}s...", wait.as_secs());
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// ", continued from 4.0 MB" after a resumed transfer, otherwise nothing.
+fn continued_from(resumed: u64) -> String {
+    if resumed > 0 {
+        format!(", continued from {}", human_bytes(resumed))
+    } else {
+        String::new()
+    }
+}
+
+/// Whether the library has this file, complete.
+async fn is_available(api: &Coordinator, file_id: &str) -> bool {
+    match library(api).await {
+        Ok(lib) => lib
+            .files
+            .iter()
+            .any(|f| f.id == file_id && f.state == FileState::Available),
+        Err(_) => false,
+    }
+}
+
+/// Where a download is assembled before it is verified and put in place. Named
+/// after the file, so running the same download again continues it.
+pub fn partial_download_path(out: &Path, file: &FileInfo) -> PathBuf {
+    out.with_file_name(format!(".{}.{}.pocketcloud-part", file.name, &file.id[..8]))
+}
+
+/// Download a file. If the connection drops, it tries again, continuing from
+/// what has arrived; after the last attempt, running the same command again
+/// continues too.
 pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Result<()> {
     let config = home.load()?;
     let api = user_client(&config)?;
@@ -741,50 +825,98 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
     }
     let out = out.unwrap_or_else(|| PathBuf::from(&file.name));
     let out = if out.is_dir() { out.join(&file.name) } else { out };
+    // Written to a side file, checked against the hash, and only then put in place.
+    let part = partial_download_path(&out, file);
     let endpoint = transport::client_endpoint(&config.network).await?;
-    let ticket: TransferTicket = api
-        .post(
-            &format!("/api/files/{}/download", file.id),
-            &CreateDownloadRequest {
-                client_node_id: endpoint.id().to_string(),
-            },
-        )
-        .await?;
-
-    println!(
-        "Downloading {} ({}) from '{}'...",
-        file.name,
-        human_bytes(file.size),
-        ticket.device_name
-    );
     let started = Instant::now();
-    // Write to a side file, check the hash, and only then put it in place.
-    let part = out.with_file_name(format!(".{}.pocketcloud-part", file.name));
-    let _ = tokio::fs::remove_file(&part).await;
-    let fetched = transport::download(
-        &endpoint,
-        &ticket.node_id,
-        &ticket.node_addr,
-        &ticket.file_id,
-        &ticket.ticket,
-        &part,
-        file.size,
-        &file.blake3,
-    )
-    .await;
+    let result = download_with_retries(&api, &endpoint, file, &part).await;
     endpoint.close().await;
-    if let Err(e) = fetched {
-        let _ = tokio::fs::remove_file(&part).await;
-        bail!("couldn't download from '{}': {e}", ticket.device_name);
-    }
-    let received = file.size;
+    let resumed = result?;
     tokio::fs::rename(&part, &out).await?;
     println!(
-        "Saved {} (original, verified, {}).",
+        "Saved {} (original, verified, {}{}).",
         out.display(),
-        rate(received, started)
+        rate(file.size - resumed.min(file.size), started),
+        continued_from(resumed)
     );
     Ok(())
+}
+
+/// Fetch `file` into `part`. Returns how much of it was there from earlier.
+async fn download_with_retries(
+    api: &Coordinator,
+    endpoint: &iroh::Endpoint,
+    file: &FileInfo,
+    part: &Path,
+) -> anyhow::Result<u64> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let ticket: anyhow::Result<TransferTicket> = api
+            .post(
+                &format!("/api/files/{}/download", file.id),
+                &CreateDownloadRequest {
+                    client_node_id: endpoint.id().to_string(),
+                },
+            )
+            .await;
+        let ticket = match ticket {
+            Ok(t) => t,
+            Err(e) => {
+                // The file is gone, so what arrived of it is of no use.
+                if api::failure_status(&e) == Some(404) {
+                    let _ = tokio::fs::remove_file(part).await;
+                }
+                return Err(e);
+            }
+        };
+        if attempt == 1 {
+            println!(
+                "Downloading {} ({}) from '{}'...",
+                file.name,
+                human_bytes(file.size),
+                ticket.device_name
+            );
+        }
+        let had = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
+        let fetched = transport::download(
+            endpoint,
+            &ticket.node_id,
+            &ticket.node_addr,
+            &ticket.file_id,
+            &ticket.ticket,
+            part,
+            file.size,
+            &file.blake3,
+        )
+        .await;
+        let e = match fetched {
+            Ok(resumed) => return Ok(resumed),
+            Err(e) => e,
+        };
+        let last = attempt == TRANSFER_ATTEMPTS;
+        match &e {
+            // What was kept from an earlier attempt was bad (download deleted it):
+            // start over.
+            TransferError::Corrupt(_) if had > 0 && !last => {
+                println!("The part downloaded earlier didn't match the file; starting over...");
+            }
+            TransferError::Interrupted(_) if !last => {
+                let wait = retry_delay(attempt);
+                println!("Connection lost ({e}); trying again in {}s...", wait.as_secs());
+                tokio::time::sleep(wait).await;
+            }
+            // Keep what arrived for the next run.
+            TransferError::Interrupted(_) => bail!(
+                "couldn't download from '{}': {e}. Run the same command again to continue where it stopped",
+                ticket.device_name
+            ),
+            TransferError::Refused { .. } | TransferError::Corrupt(_) => {
+                let _ = tokio::fs::remove_file(part).await;
+                bail!("couldn't download from '{}': {e}", ticket.device_name)
+            }
+        }
+    }
 }
 
 /// Delete a file, or with `recursive` a folder and everything in it.

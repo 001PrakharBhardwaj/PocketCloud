@@ -11,7 +11,8 @@ mod folders;
 mod inventory;
 mod relocations;
 
-pub use files::janitor;
+pub use files::{housekeeping, janitor, ABANDON_UPLOAD_AFTER_SECS};
+pub use relocations::RELOCATION_TIMEOUT_SECS;
 
 use crate::AppState;
 use axum::extract::DefaultBodyLimit;

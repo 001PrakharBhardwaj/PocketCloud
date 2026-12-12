@@ -24,8 +24,8 @@ use uuid::Uuid;
 
 /// How long a fetch ticket for the source device stays valid.
 const SOURCE_TICKET_SECS: i64 = 600;
-/// A move that hasn't finished after this long is given up.
-pub(crate) const RELOCATION_TIMEOUT_SECS: i64 = 24 * 3600;
+/// A move with no activity (no fetch attempts, no bytes arriving) for this long is given up.
+pub const RELOCATION_TIMEOUT_SECS: i64 = 24 * 3600;
 
 #[derive(sqlx::FromRow)]
 struct RelocationRow {
@@ -309,6 +309,12 @@ pub(crate) async fn relocation_source(
         SOURCE_TICKET_SECS,
     )
     .await?;
+    sqlx::query("UPDATE relocations SET touched_at = ? WHERE file_id = ? AND target_device_id = ? AND state = 'pending'")
+        .bind(now_secs())
+        .bind(&mv.file_id)
+        .bind(&device.device_id)
+        .execute(&st.pool)
+        .await?;
     Ok(Json(RelocationSource {
         file_id: mv.file_id,
         node_id,
@@ -431,11 +437,12 @@ pub(crate) async fn cancel_for_device(
 
 /// Housekeeping: give up on moves that never finished, and forget old history.
 pub(crate) async fn expire(pool: &sqlx::SqlitePool, now: i64) -> AppResult<()> {
-    let stale: Vec<(String,)> =
-        sqlx::query_as("SELECT id FROM relocations WHERE state = 'pending' AND created_at < ?")
-            .bind(now - RELOCATION_TIMEOUT_SECS)
-            .fetch_all(pool)
-            .await?;
+    let stale: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM relocations WHERE state = 'pending' AND MAX(created_at, touched_at) < ?",
+    )
+    .bind(now - RELOCATION_TIMEOUT_SECS)
+    .fetch_all(pool)
+    .await?;
     for (id,) in stale {
         let mut tx = crate::write_tx(pool).await?;
         mark_failed(&mut tx, &id, "the move timed out").await?;
