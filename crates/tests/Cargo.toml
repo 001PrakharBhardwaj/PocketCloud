@@ -11,5 +11,6 @@ pocketcloud = { path = "../node" }
 pocketcloud-coordinator = { path = "../coordinator" }
 pocketcloud-proto = { workspace = true }
 anyhow = { workspace = true }
+blake3 = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }

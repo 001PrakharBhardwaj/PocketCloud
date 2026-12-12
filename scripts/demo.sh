@@ -51,23 +51,32 @@ for d in laptop android iphone; do start_node "$d"; done
 sleep 1.5
 pc laptop devices
 
-step "Laptop uploads a 20 MB photo and chooses to store it on the Android phone"
+step "Laptop creates folders and uploads a 20 MB photo, choosing to store it on the Android phone"
+pc laptop mkdir Photos/2026
+pc laptop mkdir Documents
 head -c $((20 * 1024 * 1024)) /dev/urandom >"$DEMO/files/holiday.jpg"
-pc laptop put "$DEMO/files/holiday.jpg" --to android
+pc laptop put "$DEMO/files/holiday.jpg" --to android --into Photos/2026
 [ -f "$(ls "$DEMO"/android/blobs/* | head -1)" ] && pass "bytes are on the Android phone's disk"
 [ -z "$(ls -A "$DEMO/laptop/blobs")" ] && pass "laptop kept no copy (exactly one physical copy)"
 
 step "Android uploads a document and stores it on the laptop; iPhone stores a note on itself"
 head -c 300000 /dev/urandom >"$DEMO/files/report.pdf"
 echo "remember the milk" >"$DEMO/files/note.txt"
-pc android put "$DEMO/files/report.pdf" --to laptop
+pc android put "$DEMO/files/report.pdf" --to laptop --into Documents
 pc iphone  put "$DEMO/files/note.txt"   --to this
 
-step "The iPhone sees one unified library"
+step "The iPhone sees one unified library, organised in folders"
 pc iphone ls
+pc iphone ls Photos -r
+
+step "Folders are virtual: renaming or moving changes the library, not where bytes live"
+pc iphone mv Photos/2026/holiday.jpg Photos/2026/goa-beach.jpg
+pc iphone mv note.txt Documents
+pc iphone ls Documents
+[ "$(ls "$DEMO/android/blobs" | wc -l)" = 1 ] && pass "the photo is still on the Android phone"
 
 step "The iPhone downloads the original photo straight from the Android phone"
-pc iphone get holiday.jpg -o "$DEMO/files/holiday-from-iphone.jpg"
+pc iphone get Photos/2026/goa-beach.jpg -o "$DEMO/files/holiday-from-iphone.jpg"
 cmp "$DEMO/files/holiday.jpg" "$DEMO/files/holiday-from-iphone.jpg" && pass "downloaded file is byte-for-byte identical"
 
 step "Capacity is enforced: the iPhone only lends 5 MB"
@@ -78,19 +87,19 @@ step "Switch the Android phone off"
 stop_node android
 pc laptop devices
 pc laptop ls
-if out=$(pc laptop get holiday.jpg -o "$DEMO/files/x.jpg" 2>&1); then fail "download should be refused"; fi
+if out=$(pc laptop get goa-beach.jpg -o "$DEMO/files/x.jpg" 2>&1); then fail "download should be refused"; fi
 echo "   $out"; pass "file stays in the library, marked unavailable"
 
 step "Delete the photo while the Android phone is still offline"
-pc laptop rm holiday.jpg
-pc laptop ls
+pc laptop rm Photos/2026/goa-beach.jpg
+pc laptop ls -r
 [ -n "$(ls -A "$DEMO/android/blobs")" ] && pass "bytes still on the (offline) phone, deletion is queued"
 
 step "Switch the Android phone back on"
 start_node android
 sleep 2
 [ -z "$(ls -A "$DEMO/android/blobs")" ] && pass "phone removed the deleted photo as soon as it reconnected"
-pc iphone get report.pdf -o "$DEMO/files/report-copy.pdf"
+pc iphone get Documents/report.pdf -o "$DEMO/files/report-copy.pdf"
 cmp "$DEMO/files/report.pdf" "$DEMO/files/report-copy.pdf" && pass "other files still work"
 pc laptop devices
 

@@ -170,7 +170,7 @@ pub(crate) async fn ack_ops(
     device: DeviceCtx,
     Json(req): Json<AckOpsRequest>,
 ) -> AppResult<Json<OkResponse>> {
-    let mut tx = st.pool.begin().await?;
+    let mut tx = crate::write_tx(&st.pool).await?;
     for op_id in req.op_ids {
         let op: Option<(String, String)> =
             sqlx::query_as("SELECT kind, file_id FROM pending_ops WHERE id = ? AND device_id = ?")

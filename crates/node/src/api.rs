@@ -42,6 +42,10 @@ impl Coordinator {
         decode(self.send(self.request(Method::POST, path)).await?).await
     }
 
+    pub async fn patch<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B) -> anyhow::Result<R> {
+        decode(self.send(self.request(Method::PATCH, path).json(body)).await?).await
+    }
+
     pub async fn delete<R: DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
         decode(self.send(self.request(Method::DELETE, path)).await?).await
     }

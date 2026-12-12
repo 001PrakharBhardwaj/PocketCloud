@@ -15,7 +15,7 @@ async fn upload_to_chosen_device_and_download_original_elsewhere() {
     let work = tempfile::tempdir().unwrap();
     let photo = make_file(work.path(), "holiday.jpg", 3 * 1024 * 1024 + 17, 1);
 
-    commands::put(&laptop.home, photo.clone(), "android".into(), None)
+    commands::put(&laptop.home, photo.clone(), "android".into(), None, None)
         .await
         .unwrap();
 
@@ -45,7 +45,7 @@ async fn store_on_this_device_and_empty_file() {
     let work = tempfile::tempdir().unwrap();
     let empty = make_file(work.path(), "empty.txt", 0, 2);
 
-    commands::put(&laptop.home, empty, "this".into(), None)
+    commands::put(&laptop.home, empty, "this".into(), None, None)
         .await
         .unwrap();
     let file = file_named(&laptop.client(), "empty.txt").await;
@@ -68,7 +68,7 @@ async fn quota_is_enforced() {
     let work = tempfile::tempdir().unwrap();
     let big = make_file(work.path(), "big.bin", 2 * 1024 * 1024, 3);
 
-    let msg = err_text(commands::put(&laptop.home, big, "iphone".into(), None).await);
+    let msg = err_text(commands::put(&laptop.home, big, "iphone".into(), None, None).await);
     assert!(msg.contains("not enough space on 'iphone'"), "{msg}");
     assert!(
         files(&laptop.client()).await.is_empty(),
@@ -84,7 +84,7 @@ async fn offline_device_files_stay_listed_but_unavailable() {
     let mut android = cloud.device("android", "1GB").await;
     let work = tempfile::tempdir().unwrap();
     let photo = make_file(work.path(), "a.jpg", 1000, 4);
-    commands::put(&laptop.home, photo, "android".into(), None)
+    commands::put(&laptop.home, photo, "android".into(), None, None)
         .await
         .unwrap();
 
@@ -98,6 +98,7 @@ async fn offline_device_files_stay_listed_but_unavailable() {
             &laptop.home,
             work.path().join("a.jpg"),
             "android".into(),
+            None,
             Some("b.jpg".into()),
         )
         .await,
@@ -142,6 +143,7 @@ async fn delete_while_offline_is_applied_on_reconnect() {
         make_file(work.path(), "a.jpg", 5000, 5),
         "android".into(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -150,6 +152,7 @@ async fn delete_while_offline_is_applied_on_reconnect() {
         make_file(work.path(), "b.jpg", 5000, 6),
         "android".into(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -157,7 +160,9 @@ async fn delete_while_offline_is_applied_on_reconnect() {
     let b = file_named(&laptop.client(), "b.jpg").await;
 
     android.stop().await.unwrap();
-    commands::remove(&laptop.home, "a.jpg".into()).await.unwrap();
+    commands::remove(&laptop.home, "a.jpg".into(), false)
+        .await
+        .unwrap();
     assert!(
         files(&laptop.client()).await.iter().all(|f| f.name != "a.jpg"),
         "gone from the library at once"
@@ -195,6 +200,7 @@ async fn devices_refuse_transfers_without_valid_tickets() {
         &laptop.home,
         make_file(work.path(), "a.jpg", 100, 7),
         "this".into(),
+        None,
         None,
     )
     .await
@@ -244,6 +250,7 @@ async fn accounts_are_isolated() {
         &laptop.home,
         make_file(work.path(), "secret.txt", 10, 8),
         "this".into(),
+        None,
         None,
     )
     .await

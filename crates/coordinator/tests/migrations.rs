@@ -32,11 +32,19 @@ async fn phase0_database_upgrades_with_data_intact() {
     }
 
     let pool = pocketcloud_coordinator::open_db(path).await.expect("upgrade");
-    let files: Vec<(String, i64)> = sqlx::query_as("SELECT id, size FROM files ORDER BY id")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(files, vec![("f1".to_string(), 10), ("f2".to_string(), 20)]);
+    let files: Vec<(String, String, i64, String)> =
+        sqlx::query_as("SELECT id, name, size, folder_id FROM files ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    // Names must be unique within a folder now: the newer duplicate is renamed.
+    assert_eq!(
+        files,
+        vec![
+            ("f1".to_string(), "a.jpg".to_string(), 10, String::new()),
+            ("f2".to_string(), "a.jpg (f2)".to_string(), 20, String::new()),
+        ]
+    );
     let device = sqlx::query("SELECT name, quota_bytes FROM devices WHERE id = 'd1'")
         .fetch_one(&pool)
         .await

@@ -64,28 +64,52 @@ enum Cmd {
     Serve,
     /// Show your devices, whether they are online, and their free space.
     Devices,
-    /// List every file in your cloud, wherever it is stored.
-    Ls,
+    /// List a folder of your cloud (the top level by default), wherever its files are stored.
+    Ls {
+        /// Folder or file to show.
+        path: Option<String>,
+        /// List every file below the folder, with paths.
+        #[arg(short, long)]
+        recursive: bool,
+    },
+    /// Create a folder (and any missing folders above it).
+    Mkdir { path: String },
+    /// Move or rename a file or folder in your library. No data moves between devices.
+    Mv {
+        /// File or folder to move.
+        from: String,
+        /// An existing folder to move it into, or a new path (to rename it).
+        to: String,
+    },
     /// Upload a file and choose which device stores it.
     Put {
         path: PathBuf,
         /// Device to store it on: its name, or "this" for this device.
         #[arg(long)]
         to: String,
+        /// Library folder to put it in [default: the top level].
+        #[arg(long)]
+        into: Option<String>,
         /// Name in the library [default: the file's name].
         #[arg(long)]
         name: Option<String>,
     },
     /// Download a file from whichever device holds it.
     Get {
-        /// File name or id (an id prefix works too).
+        /// File path, name or id (an id prefix works too).
         file: String,
         /// Where to save it [default: its name, in the current folder].
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
     /// Delete a file from the cloud (works even if its device is offline).
-    Rm { file: String },
+    Rm {
+        /// File (or, with -r, folder) to delete.
+        path: String,
+        /// Delete a folder and everything in it.
+        #[arg(short, long)]
+        recursive: bool,
+    },
 }
 
 #[tokio::main]
@@ -125,9 +149,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => commands::register(&home, name, platform, quota, listen, advertise).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
         Cmd::Devices => commands::devices(&home).await,
-        Cmd::Ls => commands::list(&home).await,
-        Cmd::Put { path, to, name } => commands::put(&home, path, to, name).await,
+        Cmd::Ls { path, recursive } => commands::list(&home, path, recursive).await,
+        Cmd::Mkdir { path } => commands::mkdir(&home, path).await,
+        Cmd::Mv { from, to } => commands::mv(&home, from, to).await,
+        Cmd::Put { path, to, into, name } => commands::put(&home, path, to, into, name).await,
         Cmd::Get { file, out } => commands::get(&home, file, out).await,
-        Cmd::Rm { file } => commands::remove(&home, file).await,
+        Cmd::Rm { path, recursive } => commands::remove(&home, path, recursive).await,
     }
 }

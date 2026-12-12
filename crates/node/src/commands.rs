@@ -187,64 +187,277 @@ pub async fn devices(home: &Home) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn list(home: &Home) -> anyhow::Result<()> {
+/// Load the whole library: every folder and file.
+pub async fn library(api: &Coordinator) -> anyhow::Result<Library> {
+    api.get("/api/library").await
+}
+
+/// Find what the user means: an exact path, then a file id (or a prefix of at
+/// least 4 characters), then a file or folder name that is unique in the library.
+pub fn find<'a>(lib: &'a Library, query: &str) -> anyhow::Result<Entry<'a>> {
+    if let Ok(Some(entry)) = lib.resolve(query) {
+        return Ok(entry);
+    }
+    if let Some(f) = lib.files.iter().find(|f| f.id == query) {
+        return Ok(Entry::File(f));
+    }
+    if query.len() >= 4 && !query.contains('/') {
+        let by_id: Vec<&FileInfo> = lib.files.iter().filter(|f| f.id.starts_with(query)).collect();
+        if let [one] = by_id.as_slice() {
+            return Ok(Entry::File(one));
+        }
+    }
+    if !query.contains('/') {
+        let mut matches: Vec<(String, Entry)> = lib
+            .files
+            .iter()
+            .filter(|f| f.name == query)
+            .map(|f| (lib.file_path(f), Entry::File(f)))
+            .collect();
+        matches.extend(
+            lib.folders
+                .iter()
+                .filter(|f| f.name == query)
+                .map(|f| (lib.folder_path(&f.id), Entry::Folder(f))),
+        );
+        match matches.len() {
+            0 => {}
+            1 => return Ok(matches.remove(0).1),
+            _ => {
+                let mut paths: Vec<String> = matches.into_iter().map(|(p, _)| p).collect();
+                paths.sort();
+                bail!(
+                    "'{query}' matches several items; use the full path: {}",
+                    paths.join(", ")
+                );
+            }
+        }
+    }
+    bail!("nothing called '{query}' in your cloud")
+}
+
+pub fn find_file<'a>(lib: &'a Library, query: &str) -> anyhow::Result<&'a FileInfo> {
+    match find(lib, query)? {
+        Entry::File(f) => Ok(f),
+        Entry::Folder(f) => bail!("'{}' is a folder, not a file", lib.folder_path(&f.id)),
+        Entry::Root => bail!("that's the top level of your cloud, not a file"),
+    }
+}
+
+/// A folder given by its exact path. Returns its id (`""` for the top level).
+pub fn find_folder(lib: &Library, path: &str) -> anyhow::Result<String> {
+    match lib.resolve(path).map_err(anyhow::Error::msg)? {
+        Some(Entry::Root) => Ok(ROOT_FOLDER.to_string()),
+        Some(Entry::Folder(f)) => Ok(f.id.clone()),
+        Some(Entry::File(_)) => bail!("'{path}' is a file, not a folder"),
+        None => bail!("there's no folder '{path}' (create it with `pocketcloud mkdir {path}`)"),
+    }
+}
+
+/// How a file's state reads in listings.
+pub fn status_text(f: &FileInfo) -> &'static str {
+    match f.state {
+        FileState::Pending => "uploading",
+        FileState::Deleting => "deleting",
+        FileState::Available if f.host_online => "available",
+        FileState::Available => "unavailable (device offline)",
+    }
+}
+
+fn file_row(name: String, f: &FileInfo) -> Vec<String> {
+    vec![
+        name,
+        human_bytes(f.size),
+        f.host_device_name.clone(),
+        status_text(f).to_string(),
+        f.id[..8].to_string(),
+    ]
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// Show a folder's contents (or, with `recursive`, every file below it).
+pub async fn list(home: &Home, path: Option<String>, recursive: bool) -> anyhow::Result<()> {
     let config = home.load()?;
-    let files: Vec<FileInfo> = user_client(&config)?.get("/api/files").await?;
-    if files.is_empty() {
-        println!("Your cloud is empty. Upload something with `pocketcloud put <file> --to <device>`.");
+    let lib = library(&user_client(&config)?).await?;
+    let path = path.unwrap_or_default();
+    let folder_id = match find(&lib, &path)? {
+        Entry::File(f) => {
+            print_table(
+                &["NAME", "SIZE", "STORED ON", "STATUS", "ID"],
+                &[file_row(lib.file_path(f), f)],
+            );
+            return Ok(());
+        }
+        Entry::Folder(f) => f.id.clone(),
+        Entry::Root => ROOT_FOLDER.to_string(),
+    };
+    let base = lib.folder_path(&folder_id);
+    let headers = ["NAME", "SIZE", "STORED ON", "STATUS", "ID"];
+
+    if recursive {
+        let files = lib.files_under(&folder_id);
+        if files.is_empty() {
+            println!("No files here.");
+            return Ok(());
+        }
+        let rows: Vec<Vec<String>> = files
+            .iter()
+            .map(|f| {
+                let full = lib.file_path(f);
+                let rel = full
+                    .strip_prefix(&format!("{base}/"))
+                    .unwrap_or(&full)
+                    .to_string();
+                file_row(rel, f)
+            })
+            .collect();
+        print_table(&headers, &rows);
+        let total: u64 = files.iter().map(|f| f.size).sum();
+        println!("\n{}, {}", plural(files.len(), "file"), human_bytes(total));
         return Ok(());
     }
-    let rows: Vec<Vec<String>> = files
+
+    let folders = lib.subfolders(&folder_id);
+    let files = lib.files_in(&folder_id);
+    if folders.is_empty() && files.is_empty() {
+        if folder_id == ROOT_FOLDER {
+            println!("Your cloud is empty. Upload something with `pocketcloud put <file> --to <device>`.");
+        } else {
+            println!("'{base}' is empty.");
+        }
+        return Ok(());
+    }
+    let mut rows: Vec<Vec<String>> = folders
         .iter()
         .map(|f| {
-            let status = match (f.state, f.host_online) {
-                (FileState::Pending, _) => "uploading",
-                (_, true) => "available",
-                (_, false) => "unavailable (device offline)",
-            };
+            let inside = lib.files_under(&f.id);
+            let size: u64 = inside.iter().map(|f| f.size).sum();
             vec![
-                f.name.clone(),
-                human_bytes(f.size),
-                f.host_device_name.clone(),
-                status.to_string(),
-                f.id[..8].to_string(),
+                format!("{}/", f.name),
+                human_bytes(size),
+                String::new(),
+                format!("folder, {}", plural(inside.len(), "file")),
+                String::new(),
             ]
         })
         .collect();
-    print_table(&["NAME", "SIZE", "STORED ON", "STATUS", "ID"], &rows);
+    rows.extend(files.iter().map(|f| file_row(f.name.clone(), f)));
+    print_table(&headers, &rows);
     let total: u64 = files.iter().map(|f| f.size).sum();
-    println!("\n{} files, {}", files.len(), human_bytes(total));
+    println!(
+        "\n{}, {} ({})",
+        plural(folders.len(), "folder"),
+        plural(files.len(), "file"),
+        human_bytes(total)
+    );
     Ok(())
 }
 
-/// Find a file by exact id, unique id prefix, or unique name.
-pub fn resolve_file<'a>(files: &'a [FileInfo], query: &str) -> anyhow::Result<&'a FileInfo> {
-    if let Some(f) = files.iter().find(|f| f.id == query) {
-        return Ok(f);
+/// Create a folder, and any missing folders above it.
+pub async fn mkdir(home: &Home, path: String) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let mut lib = library(&api).await?;
+    let parts = split_path(&path).map_err(anyhow::Error::msg)?;
+    if parts.is_empty() {
+        bail!("give the folder a name, e.g. `pocketcloud mkdir Photos`");
     }
-    let by_name: Vec<&FileInfo> = files.iter().filter(|f| f.name == query).collect();
-    let matches = if by_name.is_empty() {
-        files
+    let mut parent = ROOT_FOLDER.to_string();
+    let mut created = false;
+    for name in parts {
+        if let Some(f) = lib
+            .folders
             .iter()
-            .filter(|f| query.len() >= 4 && f.id.starts_with(query))
-            .collect()
-    } else {
-        by_name
-    };
-    match matches.as_slice() {
-        [one] => Ok(one),
-        [] => bail!("no file called '{query}' in your cloud"),
-        many => {
-            let ids: Vec<String> = many
-                .iter()
-                .map(|f| format!("{} ({} on {})", &f.id[..8], f.name, f.host_device_name))
-                .collect();
-            bail!(
-                "'{query}' matches several files; use an id instead: {}",
-                ids.join(", ")
-            )
+            .find(|f| f.parent_id == parent && f.name == name)
+        {
+            parent = f.id.clone();
+            continue;
         }
+        if lib.files.iter().any(|f| f.folder_id == parent && f.name == name) {
+            bail!(
+                "'{}' is a file, so it can't hold folders",
+                join_path(&lib.folder_path(&parent), name)
+            );
+        }
+        let folder: FolderInfo = api
+            .post(
+                "/api/folders",
+                &CreateFolderRequest {
+                    parent_id: parent.clone(),
+                    name: name.to_string(),
+                },
+            )
+            .await?;
+        parent = folder.id.clone();
+        lib.folders.push(folder);
+        created = true;
     }
+    let full = lib.folder_path(&parent);
+    if created {
+        println!("Created folder '{full}'.");
+    } else {
+        println!("Folder '{full}' already exists.");
+    }
+    Ok(())
+}
+
+/// Move and/or rename a file or folder inside the library. No bytes move between devices.
+pub async fn mv(home: &Home, from: String, to: String) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let lib = library(&api).await?;
+    let source = find(&lib, &from)?;
+    let (old_path, old_name, old_parent) = match source {
+        Entry::Root => bail!("the top level of your cloud can't be moved"),
+        Entry::File(f) => (lib.file_path(f), f.name.clone(), f.folder_id.clone()),
+        Entry::Folder(f) => (lib.folder_path(&f.id), f.name.clone(), f.parent_id.clone()),
+    };
+
+    // Into an existing folder (keeping the name), or to a new path (renaming).
+    let (parent, name) = match lib.resolve(&to).map_err(anyhow::Error::msg)? {
+        Some(Entry::Root) => (ROOT_FOLDER.to_string(), old_name.clone()),
+        Some(Entry::Folder(f)) => (f.id.clone(), old_name.clone()),
+        Some(Entry::File(f)) => bail!("there's already a file at '{}'", lib.file_path(f)),
+        None if to.ends_with('/') => bail!("there's no folder '{}'", to.trim_end_matches('/')),
+        None => {
+            let parts = split_path(&to).map_err(anyhow::Error::msg)?;
+            let (name, parents) = parts.split_last().context("give a destination")?;
+            (find_folder(&lib, &parents.join("/"))?, name.to_string())
+        }
+    };
+    if parent == old_parent && name == old_name {
+        println!("'{old_path}' is already there.");
+        return Ok(());
+    }
+    let new_path = join_path(&lib.folder_path(&parent), &name);
+    let changed_name = (name != old_name).then(|| name.clone());
+    let changed_parent = (parent != old_parent).then(|| parent.clone());
+    match source {
+        Entry::File(f) => {
+            let req = UpdateFileRequest {
+                name: changed_name,
+                folder_id: changed_parent,
+            };
+            let _: FileInfo = api.patch(&format!("/api/files/{}", f.id), &req).await?;
+        }
+        Entry::Folder(f) => {
+            let req = UpdateFolderRequest {
+                name: changed_name,
+                parent_id: changed_parent,
+            };
+            let _: FolderInfo = api.patch(&format!("/api/folders/{}", f.id), &req).await?;
+        }
+        Entry::Root => unreachable!(),
+    }
+    println!("Moved '{old_path}' to '{new_path}'.");
+    Ok(())
 }
 
 pub async fn hash_file(path: &Path) -> anyhow::Result<(u64, String)> {
@@ -268,7 +481,14 @@ pub fn rate(bytes: u64, started: Instant) -> String {
     format!("{}/s", human_bytes((bytes as f64 / secs) as u64))
 }
 
-pub async fn put(home: &Home, path: PathBuf, to: String, name: Option<String>) -> anyhow::Result<()> {
+/// Upload a file to the device the user picked, into a folder of the library.
+pub async fn put(
+    home: &Home,
+    path: PathBuf,
+    to: String,
+    into: Option<String>,
+    name: Option<String>,
+) -> anyhow::Result<()> {
     let config = home.load()?;
     let api = user_client(&config)?;
     let meta = tokio::fs::metadata(&path)
@@ -285,6 +505,14 @@ pub async fn put(home: &Home, path: PathBuf, to: String, name: Option<String>) -
             .context("file name is not valid text; pass --name")?
             .to_string(),
     };
+
+    validate_name(&name).map_err(|e| anyhow::anyhow!("{e} (choose another with --name)"))?;
+    let lib = library(&api).await?;
+    let folder_id = match &into {
+        Some(folder) => find_folder(&lib, folder)?,
+        None => ROOT_FOLDER.to_string(),
+    };
+    let lib_path = join_path(&lib.folder_path(&folder_id), &name);
 
     let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
     let target = if to.eq_ignore_ascii_case("this") || to.eq_ignore_ascii_case("self") {
@@ -310,12 +538,13 @@ pub async fn put(home: &Home, path: PathBuf, to: String, name: Option<String>) -
                 size,
                 blake3: hash,
                 target_device_id: target.id.clone(),
+                folder_id,
             },
         )
         .await?;
 
     println!(
-        "Uploading {name} ({}) to '{}'...",
+        "Uploading {lib_path} ({}) to '{}'...",
         human_bytes(size),
         ticket.device_name
     );
@@ -332,7 +561,7 @@ pub async fn put(home: &Home, path: PathBuf, to: String, name: Option<String>) -
         .with_context(|| format!("can't reach '{}' at {}", ticket.device_name, ticket.endpoint))?;
     api::check(resp).await?;
     println!(
-        "Stored on '{}' and verified ({}). id {}",
+        "Stored '{lib_path}' on '{}' and verified ({}). id {}",
         ticket.device_name,
         rate(size, started),
         &ticket.file_id[..8]
@@ -343,8 +572,8 @@ pub async fn put(home: &Home, path: PathBuf, to: String, name: Option<String>) -
 pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Result<()> {
     let config = home.load()?;
     let api = user_client(&config)?;
-    let files: Vec<FileInfo> = api.get("/api/files").await?;
-    let file = resolve_file(&files, &query)?;
+    let lib = library(&api).await?;
+    let file = find_file(&lib, &query)?;
     if file.state == FileState::Pending {
         bail!("'{}' is still uploading", file.name);
     }
@@ -416,22 +645,57 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
     Ok(())
 }
 
-pub async fn remove(home: &Home, query: String) -> anyhow::Result<()> {
+/// Delete a file, or with `recursive` a folder and everything in it.
+pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Result<()> {
     let config = home.load()?;
     let api = user_client(&config)?;
-    let files: Vec<FileInfo> = api.get("/api/files").await?;
-    let file = resolve_file(&files, &query)?;
-    let _: OkResponse = api.delete(&format!("/api/files/{}", file.id)).await?;
-    if file.host_online {
-        println!(
-            "Deleted '{}'. '{}' will remove it within a few seconds.",
-            file.name, file.host_device_name
-        );
-    } else {
-        println!(
-            "Deleted '{}'. '{}' is offline and will remove it when it reconnects.",
-            file.name, file.host_device_name
-        );
+    let lib = library(&api).await?;
+    match find(&lib, &query)? {
+        Entry::Root => bail!("the top level of your cloud can't be deleted"),
+        Entry::Folder(folder) => {
+            let path = lib.folder_path(&folder.id);
+            if !recursive {
+                bail!(
+                    "'{path}' is a folder; use `pocketcloud rm -r {path}` to delete it and everything in it"
+                );
+            }
+            let files = lib.files_under(&folder.id);
+            let _: OkResponse = api
+                .delete(&format!("/api/folders/{}?recursive=true", folder.id))
+                .await?;
+            let waiting: Vec<&str> = {
+                let mut v: Vec<&str> = files
+                    .iter()
+                    .filter(|f| !f.host_online)
+                    .map(|f| f.host_device_name.as_str())
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            println!("Deleted folder '{path}' and {}.", plural(files.len(), "file"));
+            if !waiting.is_empty() {
+                println!(
+                    "Offline devices will remove their copies when they reconnect: {}.",
+                    waiting.join(", ")
+                );
+            }
+        }
+        Entry::File(file) => {
+            let path = lib.file_path(file);
+            let _: OkResponse = api.delete(&format!("/api/files/{}", file.id)).await?;
+            if file.host_online {
+                println!(
+                    "Deleted '{path}'. '{}' will remove it within a few seconds.",
+                    file.host_device_name
+                );
+            } else {
+                println!(
+                    "Deleted '{path}'. '{}' is offline and will remove it when it reconnects.",
+                    file.host_device_name
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -440,13 +704,14 @@ pub async fn remove(home: &Home, query: String) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn file(id: &str, name: &str) -> FileInfo {
+    fn file(id: &str, folder: &str, name: &str) -> FileInfo {
         FileInfo {
             id: id.into(),
             name: name.into(),
             size: 1,
             blake3: String::new(),
             state: FileState::Available,
+            folder_id: folder.into(),
             host_device_id: "d".into(),
             host_device_name: "dev".into(),
             host_online: true,
@@ -456,16 +721,84 @@ mod tests {
         }
     }
 
+    fn lib() -> Library {
+        Library {
+            folders: vec![
+                FolderInfo {
+                    id: "p".into(),
+                    parent_id: "".into(),
+                    name: "Photos".into(),
+                    created_at: 0,
+                },
+                FolderInfo {
+                    id: "q".into(),
+                    parent_id: "p".into(),
+                    name: "b.jpg".into(),
+                    created_at: 0,
+                },
+            ],
+            files: vec![
+                file("aaaa1111-x", "", "a.jpg"),
+                file("bbbb2222-x", "", "b.jpg"),
+                file("cccc3333-x", "p", "c.jpg"),
+            ],
+        }
+    }
+
     #[test]
-    fn resolves_files() {
-        let files = vec![
-            file("aaaa1111-x", "a.jpg"),
-            file("bbbb2222-x", "b.jpg"),
-            file("bbbb3333-x", "b.jpg"),
-        ];
-        assert_eq!(resolve_file(&files, "a.jpg").unwrap().id, "aaaa1111-x");
-        assert_eq!(resolve_file(&files, "bbbb2").unwrap().id, "bbbb2222-x");
-        assert!(resolve_file(&files, "b.jpg").is_err(), "ambiguous name");
-        assert!(resolve_file(&files, "zzz.jpg").is_err());
+    fn finds_by_path_id_and_unique_name() {
+        let l = lib();
+        assert!(matches!(find(&l, "a.jpg").unwrap(), Entry::File(f) if f.id == "aaaa1111-x"));
+        assert!(matches!(find(&l, "Photos/c.jpg").unwrap(), Entry::File(f) if f.id == "cccc3333-x"));
+        assert!(
+            matches!(find(&l, "c.jpg").unwrap(), Entry::File(f) if f.id == "cccc3333-x"),
+            "unique name"
+        );
+        assert!(
+            matches!(find(&l, "cccc3").unwrap(), Entry::File(f) if f.id == "cccc3333-x"),
+            "id prefix"
+        );
+        assert!(matches!(find(&l, "/").unwrap(), Entry::Root));
+        assert!(matches!(find(&l, "Photos").unwrap(), Entry::Folder(f) if f.id == "p"));
+        assert!(find(&l, "zzz.jpg").is_err());
+        assert!(find(&l, "aaa").is_err(), "prefix too short");
+    }
+
+    #[test]
+    fn exact_path_wins_over_ambiguous_name() {
+        let l = lib();
+        // "b.jpg" is a file at the top level and a folder inside Photos: the exact path wins.
+        assert!(matches!(find(&l, "b.jpg").unwrap(), Entry::File(f) if f.id == "bbbb2222-x"));
+        assert!(matches!(find(&l, "Photos/b.jpg").unwrap(), Entry::Folder(f) if f.id == "q"));
+    }
+
+    #[test]
+    fn ambiguous_names_are_refused() {
+        let mut l = lib();
+        l.files.push(file("dddd4444-x", "p", "a.jpg"));
+        // "a.jpg" resolves as an exact top-level path, so it is not ambiguous...
+        assert!(matches!(find(&l, "a.jpg").unwrap(), Entry::File(f) if f.id == "aaaa1111-x"));
+        // ...but a name that only exists in two subfolders is.
+        l.folders.push(FolderInfo {
+            id: "r".into(),
+            parent_id: "".into(),
+            name: "Other".into(),
+            created_at: 0,
+        });
+        l.files.push(file("eeee5555-x", "r", "c.jpg"));
+        let msg = format!("{:#}", find(&l, "c.jpg").unwrap_err());
+        assert!(
+            msg.contains("Other/c.jpg") && msg.contains("Photos/c.jpg"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn folders_resolve_by_exact_path_only() {
+        let l = lib();
+        assert_eq!(find_folder(&l, "").unwrap(), "");
+        assert_eq!(find_folder(&l, "Photos").unwrap(), "p");
+        assert!(find_folder(&l, "a.jpg").is_err());
+        assert!(find_folder(&l, "Nope").is_err());
     }
 }

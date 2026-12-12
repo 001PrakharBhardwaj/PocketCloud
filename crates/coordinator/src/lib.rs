@@ -53,6 +53,17 @@ impl AppState {
     }
 }
 
+/// Start a transaction that takes the write lock immediately.
+///
+/// Use it whenever a transaction reads and then writes: a plain `BEGIN` could
+/// fail with "database is locked" if another write lands in between, while
+/// `BEGIN IMMEDIATE` waits its turn (up to the busy timeout) instead.
+pub(crate) async fn write_tx(
+    pool: &SqlitePool,
+) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, sqlx::Error> {
+    pool.begin_with("BEGIN IMMEDIATE").await
+}
+
 /// Open (creating if needed) the database and bring its schema up to date.
 pub async fn open_db(path: &str) -> anyhow::Result<SqlitePool> {
     let options = SqliteConnectOptions::new()

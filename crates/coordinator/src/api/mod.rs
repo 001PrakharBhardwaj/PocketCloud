@@ -7,11 +7,12 @@
 mod accounts;
 mod devices;
 mod files;
+mod folders;
 
 pub use files::janitor;
 
 use crate::AppState;
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use pocketcloud_proto::OkResponse;
 
@@ -28,7 +29,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/devices/offline", post(devices::go_offline))
         .route("/api/ops/ack", post(devices::ack_ops))
         .route("/api/files", get(files::list_files))
-        .route("/api/files/{id}", delete(files::delete_file))
+        .route("/api/library", get(folders::get_library))
+        .route("/api/folders", post(folders::create_folder))
+        .route(
+            "/api/folders/{id}",
+            axum::routing::patch(folders::update_folder).delete(folders::delete_folder),
+        )
+        .route(
+            "/api/files/{id}",
+            axum::routing::patch(files::update_file).delete(files::delete_file),
+        )
         .route("/api/files/{id}/download", post(files::create_download))
         .route("/api/files/{id}/commit", post(files::commit_file))
         .route("/api/uploads", post(files::create_upload))

@@ -1316,6 +1316,7 @@ name = "pocketcloud-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "pocketcloud",
  "pocketcloud-coordinator",
  "pocketcloud-proto",

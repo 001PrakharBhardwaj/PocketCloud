@@ -316,3 +316,25 @@ pub async fn file_named(api: &Coordinator, name: &str) -> FileInfo {
 pub fn err_text<T: std::fmt::Debug>(r: anyhow::Result<T>) -> String {
     format!("{:#}", r.expect_err("expected an error"))
 }
+
+pub async fn library(api: &Coordinator) -> Library {
+    api.get("/api/library").await.expect("library")
+}
+
+/// Upload `name` (with `len` bytes) from `from` to the device named `to`, optionally into a folder.
+pub async fn upload(from: &Device, to: &str, into: Option<&str>, name: &str, len: usize) -> FileInfo {
+    let work = tempfile::tempdir().unwrap();
+    let path = make_file(work.path(), name, len, name.len() as u64 + len as u64);
+    commands::put(&from.home, path, to.into(), into.map(Into::into), None)
+        .await
+        .unwrap_or_else(|e| panic!("upload {name}: {e:#}"));
+    let lib = library(&from.client()).await;
+    let folder = match into {
+        Some(p) => commands::find_folder(&lib, p).unwrap(),
+        None => ROOT_FOLDER.to_string(),
+    };
+    lib.files
+        .into_iter()
+        .find(|f| f.name == name && f.folder_id == folder)
+        .expect("uploaded file")
+}

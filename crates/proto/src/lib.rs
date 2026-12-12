@@ -3,6 +3,10 @@
 //! Everything that travels between a device and the coordinator (or between
 //! two devices) is defined here, so both sides always agree on the contract.
 
+mod library;
+
+pub use library::*;
+
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -125,13 +129,15 @@ impl FileState {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileInfo {
     pub id: String,
     pub name: String,
     pub size: u64,
     pub blake3: String,
     pub state: FileState,
+    /// Folder the file is in; [`ROOT_FOLDER`] for the top level.
+    pub folder_id: String,
     pub host_device_id: String,
     pub host_device_name: String,
     pub host_online: bool,
@@ -141,12 +147,24 @@ pub struct FileInfo {
     pub created_at: i64,
 }
 
+/// Changes to a file's place in the library. Only the index changes; no bytes move.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateFileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateUploadRequest {
     pub name: String,
     pub size: u64,
     pub blake3: String,
     pub target_device_id: String,
+    /// Folder to put the file in; [`ROOT_FOLDER`] (the default) for the top level.
+    #[serde(default)]
+    pub folder_id: String,
 }
 
 /// Permission to move one file to or from one storage device.
