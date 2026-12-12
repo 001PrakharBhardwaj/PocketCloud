@@ -18,9 +18,10 @@ file and can open any file from any device.
 ## Architecture
 
 - `crates/proto`: wire types shared by every component, plus small helpers (sizes, hashes, time). Change it carefully: it is the contract.
-- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files, folders, relocations, inventory); `limits.rs` rate-limits sign-in attempts in memory.
+- `crates/net`: networking shared by coordinator and devices: `NetworkSettings` (relay, bind), endpoint setup (`bind` with `Lookup::{Off, Resolve, Publish}`), keys, and the **cloud address** (`pocketcloud://<coordinator id>?relay=…&addr=…`) that devices use as `--server`.
+- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve(Listeners { http, iroh }, …)`, `AppState`, `Settings`) plus a thin `main.rs`. `remote.rs` serves the same axum router over iroh (ALPN `pocketcloud/api/1`, HTTP/1.1 per QUIC stream via hyper), adds the peer's identity to each request (`Peer`), and loads or creates the coordinator's key (`<db>.key`). The HTTP listener defaults to 127.0.0.1:8080. Rate limits key on `auth::Source`: the peer identity over iroh, the IP over HTTP. API handlers are in `src/api/` (accounts, devices, files, folders, relocations, inventory); `limits.rs` rate-limits sign-in attempts in memory.
 - `crates/node`: the `pocketcloud` app every device runs. A library (`commands`, `node`, `transport`, `api`, `config`) plus a thin CLI `main.rs`. `node.rs` is the storage node: it accepts and serves files after checking tickets with the coordinator, sends heartbeats, and runs queued work. `transport.rs` is device-to-device networking: iroh endpoints (encrypted QUIC, NAT traversal, relays) and the `pocketcloud/blobs/1` protocol (length-prefixed JSON request and reply, then raw bytes; resumable from an offset; BLAKE3-verified at the end).
-- **Device identities:** each device's secret key is `node_key` in its config; its public key is the node id. The coordinator stores `node_id` (fixed after the first registration or heartbeat: a different one is refused) and `node_addr` (iroh `EndpointAddr` JSON, refreshed by each heartbeat). Tickets are bound to the node id of the device that may present them, and the serving device redeems a ticket together with the peer's verified node id. The coordinator API itself is still HTTP (moves onto iroh later in Phase 2). Tests use `local_network()` (no relays, 127.0.0.1).
+- **Device identities:** each device's secret key is `node_key` in its config; its public key is the node id. The coordinator stores `node_id` (fixed after the first registration or heartbeat: a different one is refused) and `node_addr` (iroh `EndpointAddr` JSON, refreshed by each heartbeat). Tickets are bound to the node id of the device that may present them, and the serving device redeems a ticket together with the peer's verified node id. Devices reach the coordinator by cloud address (`api.rs`: one cached iroh connection, a stream per request; an `http://` server still works). Its client endpoint uses the coordinator's relays (none if the address has none) and looks up its current relay. CLI `main` calls `api::finish()` so endpoints close cleanly. Tests use `local_network()` (no relays, 127.0.0.1); `Cloud.url` is the cloud address and `Cloud.http_url` the HTTP one.
 - `crates/tests`: end-to-end tests. `src/lib.rs` is a harness that runs a real coordinator and several real devices in one process (temp folders, fast timers).
 - `scripts/demo.sh`: human-readable end-to-end demo with three simulated devices.
 
@@ -43,7 +44,7 @@ Transfers resume. Partly received files stay in `incoming/<id>` (purged after 7 
   - free and open-source technology only;
   - no app stores, paid developer accounts, paid hosting, paid cloud storage or Mac rental;
   - apps are shared as installer and APK files;
-  - remote access uses iroh (free relays) and, for the iPhone, Tailscale's free plan.
+  - remote access uses iroh (free public relays and lookup); the iPhone's browser reaches the laptop's gateway at home, and away from home over Tailscale's free plan (Phase 3).
 - **Open:** the framework for the Windows and Android apps. Tauri 2 with one web UI shared with the iPhone client is recommended; Flutter is the alternative.
 
 ## Working rules
@@ -64,6 +65,6 @@ Transfers resume. Partly received files stay in `incoming/<id>` (purged after 7 
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, demo | done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage (inventory); account security (sessions, logout, password change, login rate limits); migrations, test harness, CI | done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; device identities; resumable chunked transfers; HTTPS for the coordinator | in progress: iroh transfers, identities, `pocketcloud network`, resumable transfers done; next the coordinator API over iroh |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; device identities; resumable chunked transfers; encrypted coordinator connections | in progress: iroh transfers, identities, `pocketcloud network`, resumable transfers, coordinator over iroh done; next a real-network test guide |
 | 3 | Windows desktop app (node, coordinator and gateway in the background, starts with Windows); Android app (foreground-service node); iPhone web client in Safari via the laptop's gateway; thumbnails; QR pairing; coordinator database backups; local library copy and reads without the coordinator | |
 | 4 | Encryption at rest; queued uploads to offline devices; changes made while the coordinator is off, applied when it returns | |

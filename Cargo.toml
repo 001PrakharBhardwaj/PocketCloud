@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/coordinator", "crates/node", "crates/tests"]
+members = ["crates/proto", "crates/net", "crates/coordinator", "crates/node", "crates/tests"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,18 +9,21 @@ license = "MIT"
 
 [workspace.dependencies]
 pocketcloud-proto = { path = "crates/proto" }
+pocketcloud-net = { path = "crates/net" }
 anyhow = "1"
 axum = "0.8"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
-futures = "0.3"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "client", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 iroh = "1.7"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }

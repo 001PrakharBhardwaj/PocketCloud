@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 pocketcloud = { path = "../node" }
 pocketcloud-coordinator = { path = "../coordinator" }
+pocketcloud-net = { workspace = true }
 pocketcloud-proto = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }

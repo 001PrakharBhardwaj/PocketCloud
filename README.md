@@ -12,9 +12,10 @@ device keeps each file, and you can open any file from any device.
 - **Offline-aware.** Files on a switched-off device stay in the library, marked unavailable, and come back when it reconnects.
 - **Your bytes never touch the server.** The coordinator only keeps the index. Files move directly between your devices.
 
-> Status: **Phase 1 complete**: a working command-line version with folders, device
-> management, moving files between devices, self-checking storage and account security.
-> NAT-traversing P2P and mobile and desktop apps come next (see the [roadmap](#roadmap)).
+> Status: **Phase 2 in progress**: a working command-line version with folders, device
+> management, moving files between devices, self-checking storage and account security,
+> now with encrypted connections that work across networks and transfers that resume.
+> Mobile and desktop apps come next (see the [roadmap](#roadmap)).
 
 ## How it works
 
@@ -98,35 +99,35 @@ tickets, races, and password guessing.
 
 ## Use it on your real devices
 
-Devices send files to each other directly, encrypted, over [iroh](https://iroh.computer)
-(QUIC with NAT traversal). When two devices can't reach each other directly, for example
-a phone on mobile data and a laptop at home, iroh's free public relays carry the
-still-encrypted traffic. Each device has its own permanent identity, and devices only
-accept connections that prove it. On Android, run the node inside
-[Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
-
-For now the connection to the coordinator is plain HTTP, so keep the coordinator on your
-home network or reach it over a private network such as [Tailscale](https://tailscale.com)
-(free for personal use). It moves onto encrypted connections later in Phase 2.
+Everything travels encrypted over [iroh](https://iroh.computer) (QUIC with NAT traversal):
+devices talk to the coordinator, and send files to each other, directly where possible.
+When two machines can't reach each other directly, for example a phone on mobile data
+and a laptop at home, iroh's free public relays carry the still-encrypted traffic. No
+port forwarding, VPN or account with anyone is needed. On Android, run the device app
+inside [Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
 
 ```bash
 cargo build --release
 ```
 
-**1. Run the coordinator** on an always-reachable machine: your laptop, a Raspberry Pi or a small VPS.
+**1. Run the coordinator** on the machine that keeps your library's index (your laptop):
 
 ```bash
-./target/release/pocketcloud-coordinator --listen 0.0.0.0:8080 --db pocketcloud.db
+./target/release/pocketcloud-coordinator --db pocketcloud.db
 ```
 
-**2. On each device**, sign in and join:
+It prints your **cloud address**, which looks like `pocketcloud://3b6f…?relay=…`. It stays
+the same across restarts: the coordinator's identity is a key stored next to the database
+(`pocketcloud.key`). Keep that file safe, and back it up with the database.
+
+**2. On each device**, sign in with that address and join:
 
 ```bash
-pocketcloud signup --server http://<coordinator-ip>:8080 --email you@example.com   # first device
+pocketcloud signup --server 'pocketcloud://…' --email you@example.com   # first device
 ```
 
 ```bash
-pocketcloud login  --server http://<coordinator-ip>:8080 --email you@example.com   # other devices
+pocketcloud login  --server 'pocketcloud://…' --email you@example.com   # other devices
 ```
 
 ```bash
@@ -177,10 +178,13 @@ pocketcloud passwd                        # signs out your other sign-ins; devic
 pocketcloud logout
 ```
 
-Networking needs no setup. To change it, use `pocketcloud network`:
+Networking needs no setup. To change it on a device, use `pocketcloud network`:
 `--relay none` keeps traffic on your own network, `--relay <url>` uses your own
-[relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), and `--bind 0.0.0.0:7070`
-fixes the port (for firewall rules).
+[relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), and `--bind 0.0.0.0:7071`
+fixes the port (for firewall rules). The coordinator takes the same `--relay` and `--bind`
+options (it uses UDP port 7070 by default); `--relay none` there limits the whole cloud to
+your own network. It also answers plain HTTP on `127.0.0.1:8080`, for programs on the same
+machine; `--listen none` turns that off.
 
 Each device keeps its settings and stored files in `~/.pocketcloud` (override with `--home`).
 
@@ -188,12 +192,13 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 
 - Passwords are hashed with Argon2. Session, device and ticket tokens are random 256-bit values, and only their hashes are stored.
 - Sign-ins expire after 30 days without use and can be listed and ended from any device. Changing the password ends every other sign-in. Devices have their own keys, which stop working the moment a device is removed.
-- Failed sign-ins are limited per account (5 per 15 minutes) and per network address (30), and new accounts per address (5). Unknown emails take as long to reject as wrong passwords.
-- Device-to-device transfers are end-to-end encrypted (QUIC/TLS 1.3 via iroh). Relays only pass encrypted traffic along.
-- Every device has a permanent network identity (a key pair whose secret stays on the device). The coordinator accepts only the identity a device joined with, and tells devices whom they are talking to.
+- Failed sign-ins are limited per account (5 per 15 minutes) and per source (30), and new accounts per source (5). A source is the connecting identity for encrypted connections, and the network address for plain HTTP. Unknown emails take as long to reject as wrong passwords.
+- All traffic is end-to-end encrypted (QUIC/TLS 1.3 via iroh): between devices, and between devices and the coordinator. Relays only pass encrypted traffic along.
+- The coordinator and every device have permanent network identities (key pairs whose secrets never leave the machine). The cloud address names the coordinator's identity, so devices only ever talk to the real coordinator. The coordinator accepts only the identity a device joined with, and tells devices whom they are talking to.
+- With the public relays, the coordinator publishes which relay it uses (not its IP addresses) to iroh's free lookup service, so devices still find it if that changes. With `--relay none` or your own relay, nothing is published.
 - A device serves or accepts a file only with a ticket the coordinator issued **for that device, that file and the device presenting it**: a stolen ticket is useless from anywhere else. Tickets expire (10 minutes for downloads, 1 hour for uploads).
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
-- **Not yet:** encryption between devices and the coordinator (coming in Phase 2: keep the coordinator on a trusted network or Tailscale until then), and encryption at rest (Phase 4). If the coordinator sits behind a reverse proxy, the per-address limits see the proxy's address.
+- **Not yet:** encryption at rest (Phase 4). The coordinator's optional plain HTTP listener is unencrypted: keep it on `127.0.0.1` (the default) or a network you trust.
 
 ## Roadmap
 
@@ -201,7 +206,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted device-to-device transfers, device identities and resumable transfers done |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted connections everywhere (devices and coordinator), identities, resumable transfers done; testing across real networks next |
 | 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |

@@ -29,19 +29,8 @@ pub struct DeviceConfig {
     pub node_key: Option<String>,
 }
 
-/// Networking options. The defaults suit almost everyone.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NetworkSettings {
-    /// Relay servers that help devices on different networks find each other and
-    /// carry their (end-to-end encrypted) traffic when no direct path exists:
-    /// unset or "default" for the free public relays, "none" for direct
-    /// connections only (same network), or the URL of your own relay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<String>,
-    /// Local address to use, e.g. "0.0.0.0:7070" for a fixed port. Unset: any port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind: Option<String>,
-}
+/// Networking options (relay, local address). The defaults suit almost everyone.
+pub use pocketcloud_net::NetworkSettings;
 
 /// Paths inside the home folder. Each device (or test instance) has its own.
 #[derive(Debug, Clone)]

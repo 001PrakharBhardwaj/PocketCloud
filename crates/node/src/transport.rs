@@ -23,8 +23,8 @@
 
 use crate::config::{DeviceConfig, NetworkSettings};
 use anyhow::Context;
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use pocketcloud_proto::TicketKind;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -139,57 +139,18 @@ fn interrupted(e: impl std::fmt::Display) -> TransferError {
 
 // ---------- endpoints and addresses ----------
 
-/// The local address to use, if one is set.
-fn bind_addr(settings: &NetworkSettings) -> anyhow::Result<Option<std::net::SocketAddr>> {
-    match settings.bind.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        None => Ok(None),
-        Some(addr) => addr
-            .parse()
-            .map(Some)
-            .with_context(|| format!("invalid network address '{addr}' (expected e.g. 0.0.0.0:7070)")),
-    }
-}
-
-/// Check network settings without starting anything.
-pub fn check_settings(settings: &NetworkSettings) -> anyhow::Result<()> {
-    relay_mode(settings)?;
-    bind_addr(settings)?;
-    Ok(())
-}
-
-fn relay_mode(settings: &NetworkSettings) -> anyhow::Result<RelayMode> {
-    Ok(match settings.relay.as_deref().map(str::trim) {
-        None | Some("") | Some("default") => RelayMode::Default,
-        Some("none") | Some("off") | Some("disabled") => RelayMode::Disabled,
-        Some(url) => {
-            let url = RelayUrl::from_str(url).with_context(|| format!("invalid relay URL '{url}'"))?;
-            RelayMode::custom([url])
-        }
-    })
-}
+pub use pocketcloud_net::check_settings;
 
 /// Start networking with the given identity, accepting the given protocols.
 ///
-/// Addresses are exchanged through the coordinator, so nothing is published
-/// to third-party lookup services.
+/// Devices exchange addresses through the coordinator, so nothing is published
+/// to lookup services.
 pub async fn bind(
     settings: &NetworkSettings,
     key: SecretKey,
     alpns: Vec<Vec<u8>>,
 ) -> anyhow::Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .secret_key(key)
-        .alpns(alpns)
-        .relay_mode(relay_mode(settings)?);
-    if let Some(addr) = bind_addr(settings)? {
-        builder = builder
-            .bind_addr(addr)
-            .map_err(|e| anyhow::anyhow!("can't use address {addr}: {e}"))?;
-    }
-    builder
-        .bind()
-        .await
-        .map_err(|e| anyhow::anyhow!("can't start networking: {e}"))
+    pocketcloud_net::bind(settings, key, alpns, pocketcloud_net::Lookup::Off).await
 }
 
 /// A short-lived endpoint for commands that only fetch or send (not a storage node).
@@ -199,11 +160,7 @@ pub async fn client_endpoint(settings: &NetworkSettings) -> anyhow::Result<Endpo
 
 /// A new secret network key, hex encoded.
 pub fn new_node_key() -> String {
-    SecretKey::generate()
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    pocketcloud_net::new_key()
 }
 
 /// The device's secret network key.
@@ -218,7 +175,7 @@ pub fn device_key(device: &DeviceConfig) -> anyhow::Result<SecretKey> {
 
 /// A secret network key from its hex form.
 pub fn parse_key(hex: &str) -> anyhow::Result<SecretKey> {
-    SecretKey::from_str(hex).map_err(|e| anyhow::anyhow!("this device's network key is damaged: {e}"))
+    pocketcloud_net::parse_key(hex).context("this device's network key can't be used")
 }
 
 /// The public identity of a secret key, as text (64 hex characters).

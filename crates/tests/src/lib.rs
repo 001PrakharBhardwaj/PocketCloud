@@ -35,7 +35,10 @@ pub fn test_settings() -> Settings {
 
 /// A running coordinator with its own database.
 pub struct Cloud {
+    /// Its cloud address: devices reach it over iroh, as in real use.
     pub url: String,
+    /// Its plain HTTP address on this machine.
+    pub http_url: String,
     pub dir: TempDir,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<anyhow::Result<()>>>,
@@ -53,10 +56,19 @@ impl Cloud {
             .await
             .expect("open db");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let http_url = format!("http://{}", listener.local_addr().unwrap());
+        let key = pocketcloud_coordinator::load_or_create_key(&dir.path().join("coordinator.key")).unwrap();
+        let endpoint = pocketcloud_coordinator::api_endpoint(key, &local_network())
+            .await
+            .expect("coordinator endpoint");
+        let url = pocketcloud_coordinator::cloud_address(&endpoint);
         let (stop, stopped) = oneshot::channel::<()>();
+        let listeners = pocketcloud_coordinator::Listeners {
+            http: Some(listener),
+            iroh: Some(endpoint),
+        };
         let task = tokio::spawn(pocketcloud_coordinator::serve(
-            listener,
+            listeners,
             AppState::new(pool, settings),
             async {
                 let _ = stopped.await;
@@ -64,6 +76,7 @@ impl Cloud {
         ));
         Cloud {
             url,
+            http_url,
             dir,
             stop: Some(stop),
             task: Some(task),

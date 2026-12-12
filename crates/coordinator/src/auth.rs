@@ -12,6 +12,26 @@ use rand::RngCore;
 use sqlx::SqlitePool;
 use std::sync::OnceLock;
 
+/// Where a request came from, for per-source limits: the IP address of an HTTP
+/// request, or the identity that opened an encrypted (iroh) connection.
+pub struct Source(pub String);
+
+impl FromRequestParts<AppState> for Source {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, Self::Rejection> {
+        if let Some(crate::remote::Peer(id)) = parts.extensions.get() {
+            return Ok(Source(format!("node:{id}")));
+        }
+        let ip = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        Ok(Source(format!("ip:{ip}")))
+    }
+}
+
 /// The caller acts for a user: a user session token, or any of the user's device tokens.
 pub struct UserCtx {
     pub user_id: String,

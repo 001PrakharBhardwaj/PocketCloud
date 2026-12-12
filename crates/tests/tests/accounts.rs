@@ -59,15 +59,23 @@ async fn sessions(api: &Coordinator) -> Vec<SessionInfo> {
 }
 
 async fn raw_login(cloud: &Cloud, email: &str, password: &str) -> anyhow::Result<TokenResponse> {
-    Coordinator::new(&cloud.url, None)
-        .post(
-            "/api/login",
-            &AuthRequest {
-                email: email.into(),
-                password: password.into(),
-            },
-        )
-        .await
+    login_with(&Coordinator::new(&cloud.url, None), email, password).await
+}
+
+/// Sign in over plain HTTP, as a new client each time (all from this machine's address).
+async fn http_login(cloud: &Cloud, email: &str, password: &str) -> anyhow::Result<TokenResponse> {
+    login_with(&Coordinator::new(&cloud.http_url, None), email, password).await
+}
+
+async fn login_with(api: &Coordinator, email: &str, password: &str) -> anyhow::Result<TokenResponse> {
+    api.post(
+        "/api/login",
+        &AuthRequest {
+            email: email.into(),
+            password: password.into(),
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -281,14 +289,14 @@ async fn password_guessing_is_limited() {
     cloud.signup().await;
 
     // Unknown emails and wrong passwords look the same.
-    let unknown = err_text(raw_login(&cloud, "nobody@example.com", PASSWORD).await);
+    let unknown = err_text(http_login(&cloud, "nobody@example.com", PASSWORD).await);
     assert!(unknown.contains("wrong email or password"), "{unknown}");
     for _ in 0..3 {
-        let msg = err_text(raw_login(&cloud, EMAIL, "guess-guess").await);
+        let msg = err_text(http_login(&cloud, EMAIL, "guess-guess").await);
         assert!(msg.contains("wrong email or password"), "{msg}");
     }
     // The account is locked for a while, even for the right password...
-    let err = raw_login(&cloud, EMAIL, PASSWORD).await.unwrap_err();
+    let err = http_login(&cloud, EMAIL, PASSWORD).await.unwrap_err();
     assert_eq!(pocketcloud::api::failure_status(&err), Some(429));
     let msg = format!("{err:#}");
     assert!(
@@ -296,24 +304,24 @@ async fn password_guessing_is_limited() {
         "{msg}"
     );
     // ...and this address has one failure left before it is locked out entirely.
-    let msg = err_text(raw_login(&cloud, "someone@example.com", "guess-guess").await);
+    let msg = err_text(http_login(&cloud, "someone@example.com", "guess-guess").await);
     assert!(msg.contains("wrong email or password"), "{msg}");
-    let msg = err_text(raw_login(&cloud, "someone-else@example.com", "guess-guess").await);
+    let msg = err_text(http_login(&cloud, "someone-else@example.com", "guess-guess").await);
     assert!(msg.contains("too many failed sign-in attempts"), "{msg}");
 
     // Locks lift when the window has passed.
     tokio::time::sleep(Duration::from_millis(5100)).await;
-    raw_login(&cloud, EMAIL, PASSWORD).await.unwrap();
+    http_login(&cloud, EMAIL, PASSWORD).await.unwrap();
 
     // Signing in successfully clears the account's earlier failures.
     for _ in 0..2 {
-        raw_login(&cloud, EMAIL, "guess-guess").await.unwrap_err();
+        http_login(&cloud, EMAIL, "guess-guess").await.unwrap_err();
     }
-    raw_login(&cloud, EMAIL, PASSWORD).await.unwrap();
+    http_login(&cloud, EMAIL, PASSWORD).await.unwrap();
     for _ in 0..2 {
-        raw_login(&cloud, EMAIL, "guess-guess").await.unwrap_err();
+        http_login(&cloud, EMAIL, "guess-guess").await.unwrap_err();
     }
-    raw_login(&cloud, EMAIL, PASSWORD).await.unwrap();
+    http_login(&cloud, EMAIL, PASSWORD).await.unwrap();
 
     // Checking the current password when changing it is limited the same way.
     tokio::time::sleep(Duration::from_millis(5100)).await;
@@ -339,28 +347,64 @@ async fn new_accounts_are_limited_per_network() {
         ..test_settings()
     })
     .await;
-    cloud.signup().await;
+    let signup = |api: Coordinator, email: &'static str| async move {
+        api.post::<_, TokenResponse>(
+            "/api/signup",
+            &AuthRequest {
+                email: email.into(),
+                password: PASSWORD.into(),
+            },
+        )
+        .await
+    };
+    // Plain HTTP: counted per address, whichever client asks.
+    signup(Coordinator::new(&cloud.http_url, None), "one@example.com")
+        .await
+        .unwrap();
+    signup(Coordinator::new(&cloud.http_url, None), "two@example.com")
+        .await
+        .unwrap();
+    let msg = err_text(signup(Coordinator::new(&cloud.http_url, None), "three@example.com").await);
+    assert!(msg.contains("too many new accounts from this network"), "{msg}");
+
+    // Encrypted connections reveal no address when relayed: counted per
+    // connecting identity instead.
+    let client = Coordinator::new(&cloud.url, None);
+    signup(client.clone(), "four@example.com").await.unwrap();
+    signup(client.clone(), "five@example.com").await.unwrap();
+    let msg = err_text(signup(client.clone(), "six@example.com").await);
+    assert!(msg.contains("too many new accounts"), "{msg}");
+
+    // Signing in to existing accounts is unaffected.
     let pc = Computer::new();
     commands::auth(
         &pc.home,
         cloud.url.clone(),
-        "two@example.com".into(),
+        "one@example.com".into(),
         Some(PASSWORD.into()),
-        true,
+        false,
     )
     .await
     .unwrap();
-    let msg = err_text(
-        commands::auth(
-            &pc.home,
-            cloud.url.clone(),
-            "three@example.com".into(),
-            Some(PASSWORD.into()),
-            true,
-        )
-        .await,
-    );
-    assert!(msg.contains("too many new accounts from this network"), "{msg}");
-    // Signing in to existing accounts is unaffected.
-    pc.login(&cloud).await;
+}
+
+#[tokio::test]
+async fn over_encrypted_connections_guesses_are_limited_per_identity() {
+    let cloud = Cloud::start_with(Settings {
+        auth_window_secs: 60,
+        max_failures_per_account: 100,
+        max_failures_per_ip: 3,
+        ..test_settings()
+    })
+    .await;
+    cloud.signup().await;
+    let guesser = Coordinator::new(&cloud.url, None);
+    for i in 0..3 {
+        let msg = err_text(login_with(&guesser, &format!("user{i}@example.com"), "guess-guess").await);
+        assert!(msg.contains("wrong email or password"), "{msg}");
+    }
+    let msg = err_text(login_with(&guesser, "user9@example.com", "guess-guess").await);
+    assert!(msg.contains("too many failed sign-in attempts"), "{msg}");
+    // Someone else is not locked out by it.
+    raw_login(&cloud, EMAIL, PASSWORD).await.unwrap();
 }

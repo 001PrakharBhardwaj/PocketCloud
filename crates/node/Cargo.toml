@@ -11,10 +11,15 @@ path = "src/main.rs"
 
 [dependencies]
 pocketcloud-proto = { workspace = true }
+pocketcloud-net = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
 fs2 = "0.4"
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 iroh = { workspace = true }
 reqwest = { workspace = true }
 rpassword = "7"

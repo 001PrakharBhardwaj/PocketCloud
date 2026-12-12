@@ -9,10 +9,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEMO="$ROOT/.demo"
 BIN="$ROOT/target/debug"
-SERVER="http://127.0.0.1:8090"
+HTTP="http://127.0.0.1:8090"
 export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}"
 export no_proxy="$NO_PROXY"
-export RUST_LOG="${RUST_LOG:-warn}"
+export RUST_LOG="${RUST_LOG:-warn,iroh=error,iroh_relay=error,noq=error,noq_proto=error,noq_udp=error}"
 export PC_PASSWORD="correct-horse-battery"
 
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
@@ -36,9 +36,15 @@ step "Build"
 rm -rf "$DEMO" && mkdir -p "$DEMO/files"
 
 step "Start the coordinator"
-"$BIN/pocketcloud-coordinator" --listen 127.0.0.1:8090 --db "$DEMO/coordinator.db" >"$DEMO/coordinator.log" 2>&1 &
+# Everything runs on this machine, so no relays; any free UDP port.
+"$BIN/pocketcloud-coordinator" --db "$DEMO/coordinator.db" --relay none --bind 127.0.0.1:0 \
+  --listen 127.0.0.1:8090 >"$DEMO/coordinator.log" 2>&1 &
 COORD_PID=$!
-for _ in $(seq 50); do curl -sf "$SERVER/health" >/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do curl -sf "$HTTP/health" >/dev/null && break; sleep 0.1; done
+# Devices reach the coordinator by its cloud address: encrypted, and only the
+# coordinator holding that identity can answer.
+SERVER=$(grep -o 'pocketcloud://[^ ]*' "$DEMO/coordinator.log" | head -1)
+[ -n "$SERVER" ] && pass "cloud address: ${SERVER:0:40}..." || fail "coordinator printed no cloud address"
 
 step "Create an account on the laptop; sign in on the phones"
 pc laptop  signup --server "$SERVER" --email me@example.com

@@ -24,7 +24,7 @@ struct Cli {
 enum Cmd {
     /// Create a PocketCloud account.
     Signup {
-        /// Coordinator URL, e.g. http://192.168.1.10:8080
+        /// Your cloud address (pocketcloud://…), as the coordinator shows it.
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -35,6 +35,7 @@ enum Cmd {
     },
     /// Sign in to an existing account on this device.
     Login {
+        /// Your cloud address (pocketcloud://…), as the coordinator shows it.
         #[arg(long)]
         server: String,
         #[arg(long)]
@@ -77,7 +78,7 @@ enum Cmd {
         /// public relays), "none" (same network only), or your own relay's URL.
         #[arg(long)]
         relay: Option<String>,
-        /// Local address to use, e.g. 0.0.0.0:7070 for a fixed port, or "any".
+        /// Local address to use, e.g. 0.0.0.0:7071 for a fixed port, or "any".
         #[arg(long)]
         bind: Option<String>,
     },
@@ -186,12 +187,16 @@ enum DeviceCmd {
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| pocketcloud_net::DEFAULT_LOG_FILTER.into()),
         )
         .with_target(false)
         .init();
     let cli = Cli::parse();
-    if let Err(e) = run(cli).await {
+    let result = run(cli).await;
+    // Close connections to the coordinator properly before exiting.
+    pocketcloud::api::finish().await;
+    if let Err(e) = result {
         eprintln!("error: {e:#}");
         std::process::exit(1);
     }

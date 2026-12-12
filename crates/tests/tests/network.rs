@@ -179,3 +179,87 @@ async fn network_settings_are_checked_before_they_are_saved() {
     assert!(commands::network(&home, Some("none".into()), None).is_err());
     assert_eq!(std::fs::read(home.config_path()).unwrap(), b"{ broken");
 }
+
+#[tokio::test]
+async fn devices_only_talk_to_their_own_coordinator() {
+    let cloud = Cloud::start().await;
+    cloud.signup().await;
+    let real = pocketcloud_net::parse_cloud_address(&cloud.url).unwrap();
+
+    // The right network address, but someone else's identity: refused.
+    let impostor = iroh::SecretKey::generate().public();
+    let forged = pocketcloud_net::format_cloud_address(&iroh::EndpointAddr::from_parts(
+        impostor,
+        real.addrs.iter().cloned(),
+    ));
+    let sign_in = |server: String| async move {
+        pocketcloud::api::Coordinator::new(&server, None)
+            .post::<_, TokenResponse>(
+                "/api/login",
+                &AuthRequest {
+                    email: "nobody@example.com".into(),
+                    password: "not the password".into(),
+                },
+            )
+            .await
+            .unwrap_err()
+    };
+    let err = sign_in(forged).await;
+    assert_eq!(pocketcloud::api::failure_status(&err), None, "never answered");
+    assert!(
+        format!("{err:#}").contains("cannot reach the PocketCloud server"),
+        "{err:#}"
+    );
+
+    // The real one answers (here: with a refusal).
+    let err = sign_in(cloud.url.clone()).await;
+    assert_eq!(pocketcloud::api::failure_status(&err), Some(401), "{err:#}");
+}
+
+#[tokio::test]
+async fn the_coordinator_keeps_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pocketcloud.key");
+    let first = pocketcloud_coordinator::load_or_create_key(&path).unwrap();
+    let again = pocketcloud_coordinator::load_or_create_key(&path).unwrap();
+    assert_eq!(first.public(), again.public());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "only its owner can read the key");
+    }
+    std::fs::write(&path, "garbage").unwrap();
+    let msg = format!(
+        "{:#}",
+        pocketcloud_coordinator::load_or_create_key(&path).unwrap_err()
+    );
+    assert!(msg.contains("coordinator's key"), "{msg}");
+}
+
+#[tokio::test]
+async fn a_wrong_server_address_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home {
+        root: dir.path().join("dev"),
+    };
+    for (server, expect) in [
+        ("192.168.1.10:8080", "is not a PocketCloud address"),
+        (
+            "pocketcloud://not-an-identity",
+            "is not a valid PocketCloud address",
+        ),
+    ] {
+        let msg = err_text(
+            commands::auth(
+                &home,
+                server.into(),
+                "me@example.com".into(),
+                Some("long enough password".into()),
+                false,
+            )
+            .await,
+        );
+        assert!(msg.contains(expect), "{server}: {msg}");
+    }
+}

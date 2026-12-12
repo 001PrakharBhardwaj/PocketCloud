@@ -977,7 +977,7 @@ pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Resu
 /// Show this device's network settings, changing them first if asked.
 ///
 /// `relay`: "default" (the free public relays), "none" (same network only) or
-/// the URL of your own relay. `bind`: a local address like 0.0.0.0:7070, or
+/// the URL of your own relay. `bind`: a local address like 0.0.0.0:7071, or
 /// "any" for any port.
 pub fn network(home: &Home, relay: Option<String>, bind: Option<String>) -> anyhow::Result<()> {
     // Without a setup yet, start one; never overwrite a setup that can't be read.

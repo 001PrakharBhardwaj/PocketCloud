@@ -1,73 +1,280 @@
 //! Small typed client for the coordinator API.
+//!
+//! The coordinator is reached by its **cloud address** (`pocketcloud://…`):
+//! an encrypted iroh connection to the coordinator's own identity, from any
+//! network. A plain `http://` URL also works, for a coordinator on this machine
+//! or a trusted network.
 
 use anyhow::Context;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use iroh::endpoint::Connection;
+use iroh::{Endpoint, EndpointAddr};
 use pocketcloud_proto::ApiError;
-use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// How long to wait to reach the coordinator.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one request may take, all told.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Largest answer accepted from the coordinator.
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Coordinator {
-    base: String,
+    /// For messages: which server this is.
+    server: String,
     token: Option<String>,
-    http: reqwest::Client,
+    link: Link,
+}
+
+#[derive(Clone)]
+enum Link {
+    Http {
+        base: String,
+        http: reqwest::Client,
+    },
+    Iroh(Arc<IrohLink>),
+    /// The address couldn't be read; every request reports why.
+    Invalid(String),
 }
 
 impl Coordinator {
-    pub fn new(base: &str, token: Option<String>) -> Self {
+    /// A client for the coordinator at `server` (a cloud address or an HTTP URL).
+    pub fn new(server: &str, token: Option<String>) -> Self {
+        let server = server.trim();
+        let link = if pocketcloud_net::is_cloud_address(server) {
+            match pocketcloud_net::parse_cloud_address(server) {
+                Ok(addr) => Link::Iroh(Arc::new(IrohLink::new(addr))),
+                Err(e) => Link::Invalid(format!("{e:#}")),
+            }
+        } else if server.starts_with("http://") || server.starts_with("https://") {
+            Link::Http {
+                base: server.trim_end_matches('/').to_string(),
+                http: http_client(),
+            }
+        } else {
+            Link::Invalid(format!(
+                "'{server}' is not a PocketCloud address: use the address your coordinator shows \
+                 (it starts with pocketcloud://)"
+            ))
+        };
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            server: describe_server(server),
             token,
-            http: http_client(),
-        }
-    }
-
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let req = self.http.request(method, format!("{}{}", self.base, path));
-        match &self.token {
-            Some(t) => req.bearer_auth(t),
-            None => req,
+            link,
         }
     }
 
     pub async fn get<R: DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
-        decode(self.send(self.request(Method::GET, path)).await?).await
+        self.call(Method::GET, path, None).await
     }
 
     pub async fn post<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B) -> anyhow::Result<R> {
-        decode(self.send(self.request(Method::POST, path).json(body)).await?).await
+        self.call(Method::POST, path, Some(serde_json::to_vec(body)?))
+            .await
     }
 
     pub async fn post_empty<R: DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
-        decode(self.send(self.request(Method::POST, path)).await?).await
+        self.call(Method::POST, path, None).await
     }
 
     pub async fn patch<B: Serialize, R: DeserializeOwned>(&self, path: &str, body: &B) -> anyhow::Result<R> {
-        decode(self.send(self.request(Method::PATCH, path).json(body)).await?).await
+        self.call(Method::PATCH, path, Some(serde_json::to_vec(body)?))
+            .await
     }
 
     pub async fn delete<R: DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
-        decode(self.send(self.request(Method::DELETE, path)).await?).await
+        self.call(Method::DELETE, path, None).await
     }
 
-    async fn send(&self, req: RequestBuilder) -> anyhow::Result<Response> {
-        req.send()
+    async fn call<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<R> {
+        let reply = self
+            .send(method, path, body)
             .await
-            .with_context(|| format!("cannot reach the PocketCloud server at {}", self.base))
+            .with_context(|| format!("cannot reach the PocketCloud server at {}", self.server))?;
+        if !(200..300).contains(&reply.status) {
+            return Err(failure(reply).into());
+        }
+        serde_json::from_slice(&reply.body).context("unexpected response from server")
     }
+
+    async fn send(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> anyhow::Result<Reply> {
+        match &self.link {
+            Link::Invalid(why) => anyhow::bail!("{why}"),
+            Link::Http { base, http } => {
+                let mut req = http.request(method, format!("{base}{path}"));
+                if let Some(t) = &self.token {
+                    req = req.bearer_auth(t);
+                }
+                if let Some(body) = body {
+                    req = req.header(CONTENT_TYPE, "application/json").body(body);
+                }
+                let resp = req.send().await?;
+                let status = resp.status().as_u16();
+                let body = resp.bytes().await?;
+                Ok(Reply { status, body })
+            }
+            Link::Iroh(link) => tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                link.send(method, path, self.token.as_deref(), body),
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the server didn't answer in time"))),
+        }
+    }
+}
+
+/// A short name for `server` in messages.
+fn describe_server(server: &str) -> String {
+    match pocketcloud_net::parse_cloud_address(server) {
+        Ok(addr) => format!("pocketcloud://{}…", &addr.id.to_string()[..12]),
+        Err(_) => server.to_string(),
+    }
+}
+
+struct Reply {
+    status: u16,
+    body: Bytes,
+}
+
+/// How this app introduces itself. Shown in the sessions list, so people can
+/// tell their sign-ins apart.
+fn user_agent() -> String {
+    format!(
+        "pocketcloud/{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    )
 }
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        // Shown in the sessions list, so people can tell their sign-ins apart.
-        .user_agent(format!(
-            "pocketcloud/{} ({})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS
-        ))
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(user_agent())
         .build()
         .expect("http client")
+}
+
+/// An encrypted connection to the coordinator, opened on first use and reused.
+struct IrohLink {
+    addr: EndpointAddr,
+    endpoint: tokio::sync::OnceCell<Endpoint>,
+    conn: tokio::sync::Mutex<Option<Connection>>,
+}
+
+impl IrohLink {
+    fn new(addr: EndpointAddr) -> Self {
+        Self {
+            addr,
+            endpoint: tokio::sync::OnceCell::new(),
+            conn: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The open connection, or a new one.
+    async fn connection(&self, fresh: bool) -> anyhow::Result<Connection> {
+        let endpoint = self
+            .endpoint
+            .get_or_try_init(|| pocketcloud_net::coordinator_client(&self.addr))
+            .await?;
+        let mut current = self.conn.lock().await;
+        if let Some(conn) = current.as_ref() {
+            if !fresh && conn.close_reason().is_none() {
+                return Ok(conn.clone());
+            }
+        }
+        let conn = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            endpoint.connect(self.addr.clone(), pocketcloud_net::API_ALPN),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("it didn't answer"))?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        *current = Some(conn.clone());
+        Ok(conn)
+    }
+
+    /// One HTTP request on its own stream.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<Reply> {
+        // A connection that broke while idle is only noticed when used: then
+        // nothing was sent yet, so a new connection can safely be tried.
+        let (send, recv) = match self.connection(false).await?.open_bi().await {
+            Ok(streams) => streams,
+            Err(_) => self.connection(true).await?.open_bi().await?,
+        };
+        let io = TokioIo::new(tokio::io::join(recv, send));
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+        let driver = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "coordinator")
+            .header(USER_AGENT, user_agent());
+        if let Some(t) = token {
+            request = request.header(AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if body.is_some() {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        let request = request.body(Full::new(Bytes::from(body.unwrap_or_default())))?;
+        let result = async {
+            let response = sender.send_request(request).await?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), MAX_RESPONSE)
+                .collect()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .to_bytes();
+            anyhow::Ok(Reply { status, body })
+        }
+        .await;
+        driver.abort();
+        result
+    }
+}
+
+impl Drop for IrohLink {
+    fn drop(&mut self) {
+        // Close the endpoint properly (it can't be done here: closing waits).
+        if let Some(endpoint) = self.endpoint.take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let closing = runtime.spawn(async move { endpoint.close().await });
+                CLOSING.lock().unwrap().push(closing);
+            }
+        }
+    }
+}
+
+/// Endpoints being closed in the background.
+static CLOSING: Mutex<Vec<tokio::task::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Wait until connections to the coordinator that are no longer used have
+/// closed properly. Call before the program exits.
+pub async fn finish() {
+    let pending: Vec<_> = std::mem::take(&mut *CLOSING.lock().unwrap());
+    for closing in pending {
+        let _ = tokio::time::timeout(Duration::from_secs(3), closing).await;
+    }
 }
 
 /// A request the server (or another device) answered with an error.
@@ -92,26 +299,16 @@ pub fn failure_status(err: &anyhow::Error) -> Option<u16> {
         .map(|f| f.status)
 }
 
-/// Turn an error response into a readable message.
-pub async fn check(resp: Response) -> anyhow::Result<Response> {
-    if resp.status().is_success() {
-        return Ok(resp);
-    }
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    let message = match serde_json::from_str::<ApiError>(&text) {
+/// Turn an error answer into a readable message.
+fn failure(reply: Reply) -> ApiFailure {
+    let text = String::from_utf8_lossy(&reply.body);
+    let message = match serde_json::from_slice::<ApiError>(&reply.body) {
         Ok(e) => e.error,
-        Err(_) if text.is_empty() => format!("request failed: {status}"),
-        Err(_) => format!("request failed: {status}: {text}"),
+        Err(_) if text.is_empty() => format!("request failed: {}", reply.status),
+        Err(_) => format!("request failed: {}: {text}", reply.status),
     };
-    Err(ApiFailure {
-        status: status.as_u16(),
+    ApiFailure {
+        status: reply.status,
         message,
     }
-    .into())
-}
-
-async fn decode<R: DeserializeOwned>(resp: Response) -> anyhow::Result<R> {
-    let resp = check(resp).await?;
-    resp.json().await.context("unexpected response from server")
 }

@@ -7,11 +7,15 @@ license.workspace = true
 
 [dependencies]
 pocketcloud-proto = { workspace = true }
+pocketcloud-net = { workspace = true }
 anyhow = { workspace = true }
 argon2 = "0.5"
 axum = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+iroh = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

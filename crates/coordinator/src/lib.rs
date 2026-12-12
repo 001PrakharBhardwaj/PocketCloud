@@ -2,11 +2,17 @@
 //!
 //! It stores metadata only (accounts, devices, the file index, presence and
 //! queued work). File contents move directly between the user's devices.
+//!
+//! Devices reach it over iroh by its cloud address (see [`remote`]); a plain
+//! HTTP listener serves this machine (and, later, the iPhone's web client).
 
 pub mod api;
 mod auth;
 mod error;
 mod limits;
+pub mod remote;
+
+pub use remote::{api_endpoint, cloud_address, load_or_create_key};
 
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -30,9 +36,11 @@ pub struct Settings {
     pub auth_window_secs: u64,
     /// Failed sign-ins (or password checks) allowed per account in the window.
     pub max_failures_per_account: usize,
-    /// Failed sign-ins allowed per IP address in the window, across all accounts.
+    /// Failed sign-ins allowed per source in the window, across all accounts. A
+    /// source is an IP address for HTTP requests, and the connecting identity
+    /// for encrypted (iroh) ones, which reveal no address when relayed.
     pub max_failures_per_ip: usize,
-    /// New accounts allowed per IP address in the window.
+    /// New accounts allowed per source in the window.
     pub max_signups_per_ip: usize,
 }
 
@@ -125,15 +133,46 @@ pub async fn open_db(path: &str) -> anyhow::Result<SqlitePool> {
         .with_context(|| format!("opening database {path}"))
 }
 
+/// Where the coordinator takes requests.
+#[derive(Default)]
+pub struct Listeners {
+    /// Plain HTTP: for this machine, or a network you trust.
+    pub http: Option<tokio::net::TcpListener>,
+    /// Encrypted connections from devices anywhere, by cloud address.
+    pub iroh: Option<iroh::Endpoint>,
+}
+
 /// Serve the API until `shutdown` completes.
 pub async fn serve(
-    listener: tokio::net::TcpListener,
+    listeners: Listeners,
     state: AppState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let janitor = tokio::spawn(api::janitor(state.clone()));
-    let app = api::router(state).into_make_service_with_connect_info::<SocketAddr>();
-    let result = axum::serve(listener, app).with_graceful_shutdown(shutdown).await;
+    let router = api::router(state);
+    let remote = listeners
+        .iroh
+        .clone()
+        .map(|endpoint| tokio::spawn(remote::serve(endpoint, router.clone())));
+    let result = match listeners.http {
+        Some(listener) => {
+            let app = router.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context("server error")
+        }
+        None => {
+            shutdown.await;
+            Ok(())
+        }
+    };
+    if let Some(endpoint) = listeners.iroh {
+        endpoint.close().await;
+    }
+    if let Some(remote) = remote {
+        remote.abort();
+    }
     janitor.abort();
-    result.context("server error")
+    result
 }

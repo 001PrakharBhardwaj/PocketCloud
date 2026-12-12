@@ -2612,9 +2612,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "bytes",
  "clap",
  "fs2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
+ "pocketcloud-net",
  "pocketcloud-proto",
  "reqwest 0.12.28",
  "rpassword",
@@ -2635,6 +2640,10 @@ dependencies = [
  "axum",
  "blake3",
  "clap",
+ "hyper",
+ "hyper-util",
+ "iroh",
+ "pocketcloud-net",
  "pocketcloud-proto",
  "rand 0.8.8",
  "serde",
@@ -2645,6 +2654,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "pocketcloud-net"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "serde",
+ "url",
 ]
 
 [[package]]
@@ -2663,6 +2682,7 @@ dependencies = [
  "iroh",
  "pocketcloud",
  "pocketcloud-coordinator",
+ "pocketcloud-net",
  "pocketcloud-proto",
  "sqlx",
  "tempfile",

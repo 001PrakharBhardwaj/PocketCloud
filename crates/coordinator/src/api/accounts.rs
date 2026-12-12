@@ -2,15 +2,14 @@
 //! sessions, change password. Failed attempts are rate-limited.
 
 use super::{is_unique_violation, ok};
-use crate::auth::{self, UserCtx};
+use crate::auth::{self, Source, UserCtx};
 use crate::error::{AppError, AppResult};
 use crate::limits::human_wait;
 use crate::AppState;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use pocketcloud_proto::*;
-use std::net::SocketAddr;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -23,7 +22,7 @@ fn too_many(wait: Duration, what: &str) -> AppError {
 
 pub(crate) async fn signup(
     State(st): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Source(source): Source,
     headers: HeaderMap,
     Json(req): Json<AuthRequest>,
 ) -> AppResult<Json<TokenResponse>> {
@@ -33,7 +32,7 @@ pub(crate) async fn signup(
     }
     validate_password(&req.password).map_err(AppError::bad_request)?;
     st.limiter
-        .attempt(&[(format!("signup-ip:{}", peer.ip()), st.settings.max_signups_per_ip)])
+        .attempt(&[(format!("signup-from:{source}"), st.settings.max_signups_per_ip)])
         .map_err(|wait| too_many(wait, "too many new accounts from this network"))?;
     let hash = auth::hash_password(&req.password).await?;
     let user_id = Uuid::new_v4().to_string();
@@ -57,7 +56,7 @@ pub(crate) async fn signup(
 
 pub(crate) async fn login(
     State(st): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Source(source): Source,
     headers: HeaderMap,
     Json(req): Json<AuthRequest>,
 ) -> AppResult<Json<TokenResponse>> {
@@ -68,7 +67,7 @@ pub(crate) async fn login(
         .limiter
         .attempt(&[
             (account_key.clone(), st.settings.max_failures_per_account),
-            (format!("login-ip:{}", peer.ip()), st.settings.max_failures_per_ip),
+            (format!("login-from:{source}"), st.settings.max_failures_per_ip),
         ])
         .map_err(|wait| too_many(wait, "too many failed sign-in attempts"))?;
     let row: Option<(String, String)> = sqlx::query_as("SELECT id, password_hash FROM users WHERE email = ?")
