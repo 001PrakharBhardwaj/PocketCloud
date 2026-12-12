@@ -1,0 +1,304 @@
+//! Shared wire types for PocketCloud.
+//!
+//! Everything that travels between a device and the coordinator (or between
+//! two devices) is defined here, so both sides always agree on the contract.
+
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How often a device tells the coordinator it is alive.
+pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
+/// A device that has not sent a heartbeat for this long is shown as offline.
+pub const OFFLINE_AFTER_SECS: i64 = 15;
+/// Header used to present a transfer ticket to a storage node.
+pub const TICKET_HEADER: &str = "x-pocketcloud-ticket";
+
+// ---------- accounts ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthRequest {
+    pub email: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub token: String,
+    pub user_id: String,
+}
+
+// ---------- devices ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub name: String,
+    pub platform: String,
+    /// How much of this device's storage the user lends to the cloud.
+    pub quota_bytes: u64,
+    /// Where other devices can reach this device's storage node.
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceResponse {
+    pub device_id: String,
+    pub device_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatRequest {
+    pub endpoint: String,
+    /// Free space actually left on the device's disk.
+    pub disk_free_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatResponse {
+    /// Work the coordinator queued for this device while it was away.
+    pub ops: Vec<PendingOp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpKind {
+    Delete,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOp {
+    pub id: i64,
+    pub kind: OpKind,
+    pub file_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AckOpsRequest {
+    pub op_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub last_seen: i64,
+    pub endpoint: String,
+    pub quota_bytes: u64,
+    /// Bytes of cloud files stored on this device.
+    pub used_bytes: u64,
+    /// Bytes reserved by uploads that are in progress.
+    pub reserved_bytes: u64,
+    /// Space a new upload can use right now (quota and real disk both respected).
+    pub free_bytes: u64,
+}
+
+// ---------- files ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileState {
+    /// Space reserved, bytes still travelling to the storage device.
+    Pending,
+    /// Stored and verified on its device.
+    Available,
+    /// Deleted by the user; waiting for the device to remove the bytes.
+    Deleting,
+}
+
+impl FileState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileState::Pending => "pending",
+            FileState::Available => "available",
+            FileState::Deleting => "deleting",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pending" => Some(FileState::Pending),
+            "available" => Some(FileState::Available),
+            "deleting" => Some(FileState::Deleting),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub blake3: String,
+    pub state: FileState,
+    pub host_device_id: String,
+    pub host_device_name: String,
+    pub host_online: bool,
+    pub host_last_seen: i64,
+    /// True when the file can be downloaded right now.
+    pub available: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateUploadRequest {
+    pub name: String,
+    pub size: u64,
+    pub blake3: String,
+    pub target_device_id: String,
+}
+
+/// Permission to move one file to or from one storage device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferTicket {
+    pub file_id: String,
+    pub ticket: String,
+    pub endpoint: String,
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TicketKind {
+    Upload,
+    Download,
+}
+
+impl TicketKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TicketKind::Upload => "upload",
+            TicketKind::Download => "download",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemTicketRequest {
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemTicketResponse {
+    pub file_id: String,
+    pub kind: TicketKind,
+    pub size: u64,
+    pub blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitRequest {
+    pub blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiError {
+    pub error: String,
+}
+
+// ---------- helpers ----------
+
+pub fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn is_online(last_seen: i64, now: i64) -> bool {
+    last_seen > 0 && now - last_seen <= OFFLINE_AFTER_SECS
+}
+
+/// A BLAKE3 digest written as 64 lowercase hex characters.
+pub fn is_valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parse sizes like `500MB`, `1.5GB`, `2TB` or plain bytes. Units are powers of 1024.
+pub fn parse_size(input: &str) -> Option<u64> {
+    let s = input.trim().to_ascii_uppercase().replace(' ', "");
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let value: f64 = num.parse().ok()?;
+    let mult: u64 = match unit {
+        "" | "B" => 1,
+        "K" | "KB" | "KIB" => 1 << 10,
+        "M" | "MB" | "MIB" => 1 << 20,
+        "G" | "GB" | "GIB" => 1 << 30,
+        "T" | "TB" | "TIB" => 1 << 40,
+        _ => return None,
+    };
+    if !value.is_finite() || value < 0.0 {
+        return None;
+    }
+    Some((value * mult as f64).round() as u64)
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+pub fn human_ago(ts: i64, now: i64) -> String {
+    if ts <= 0 {
+        return "never".into();
+    }
+    let d = (now - ts).max(0);
+    match d {
+        0..=59 => format!("{d}s ago"),
+        60..=3599 => format!("{}m ago", d / 60),
+        3600..=86399 => format!("{}h ago", d / 3600),
+        _ => format!("{}d ago", d / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("10GB"), Some(10 << 30));
+        assert_eq!(parse_size("1.5 kb"), Some(1536));
+        assert_eq!(parse_size("5PB"), None);
+        assert_eq!(parse_size("-1MB"), None);
+    }
+
+    #[test]
+    fn sizes_format() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(10 << 30), "10.0 GB");
+    }
+
+    #[test]
+    fn hashes_validate() {
+        assert!(is_valid_hash(&"a".repeat(64)));
+        assert!(!is_valid_hash(&"A".repeat(64)));
+        assert!(!is_valid_hash("abc"));
+    }
+
+    #[test]
+    fn online_window() {
+        assert!(is_online(100, 110));
+        assert!(!is_online(100, 100 + OFFLINE_AFTER_SECS + 1));
+        assert!(!is_online(0, 5));
+    }
+}

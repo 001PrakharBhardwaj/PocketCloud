@@ -1,0 +1,9 @@
+[package]
+name = "pocketcloud-proto"
+description = "Shared API types and helpers for PocketCloud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }

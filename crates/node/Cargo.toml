@@ -1,0 +1,28 @@
+[package]
+name = "pocketcloud"
+description = "PocketCloud device app: browse the unified library and act as a storage node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pocketcloud"
+path = "src/main.rs"
+
+[dependencies]
+pocketcloud-proto = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+blake3 = { workspace = true }
+clap = { workspace = true }
+fs2 = "0.4"
+futures = { workspace = true }
+reqwest = { workspace = true }
+rpassword = "7"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
