@@ -79,6 +79,26 @@ impl Cloud {
             .expect("open db")
     }
 
+    /// Wait until `dev` has done and confirmed all the work queued for it (such
+    /// as deleting the old copy of a file that moved away).
+    pub async fn wait_until_caught_up(&self, dev: &Device) {
+        let id = dev.home.load().unwrap().device.expect("registered").id;
+        let db = self.db().await;
+        wait_for(&format!("{} to finish its queued work", dev.name), || {
+            let (db, id) = (db.clone(), id.clone());
+            async move {
+                let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pending_ops WHERE device_id = ?")
+                    .bind(&id)
+                    .fetch_one(&db)
+                    .await
+                    .ok()?;
+                (n == 0).then_some(())
+            }
+        })
+        .await;
+        db.close().await;
+    }
+
     /// Create the account (on a home folder that is not a device).
     pub async fn signup(&self) {
         let home = Home::new(Some(self.dir.path().join("signup-home"))).unwrap();

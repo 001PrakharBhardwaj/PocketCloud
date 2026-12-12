@@ -489,7 +489,7 @@ async fn move_a_folder() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
-    let _android = cloud.device("android", "1GB").await;
+    let android = cloud.device("android", "1GB").await;
     let mut ipad = cloud.device("ipad", "1GB").await;
     commands::mkdir(&laptop.home, "Photos/2024".into()).await.unwrap();
     upload(&laptop, "android", Some("Photos"), "a.jpg", 1000).await;
@@ -508,6 +508,9 @@ async fn move_a_folder() {
     }
     assert_eq!(file_named(&api, "outside.jpg").await.host_device_name, "android");
     assert_eq!(laptop.stored_ids().len(), 3);
+    // Let android finish deleting its old copy of a.jpg: until it confirms,
+    // a.jpg can't move back there (see `no_move_back_until_the_old_copy_is_cleaned_up`).
+    cloud.wait_until_caught_up(&android).await;
 
     // Files that can't move are reported; the rest still move.
     upload(&laptop, "ipad", Some("Photos"), "d.jpg", 1000).await;

@@ -181,14 +181,21 @@ async fn delete_while_offline_is_applied_on_reconnect() {
     })
     .await;
     assert!(android.blob_path(&b.id).exists(), "other files untouched");
+    // The device deletes the bytes first and confirms afterwards, so the space
+    // is released a moment after the file disappears.
     let api = laptop.client();
-    let used = devices(&api)
-        .await
-        .into_iter()
-        .find(|d| d.name == "android")
-        .unwrap()
-        .used_bytes;
-    assert_eq!(used, 5000, "space from the deleted file is released");
+    wait_for("the deleted file's space to be released", || {
+        let api = api.clone();
+        async move {
+            let used = devices(&api)
+                .await
+                .into_iter()
+                .find(|d| d.name == "android")?
+                .used_bytes;
+            (used == 5000).then_some(())
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
