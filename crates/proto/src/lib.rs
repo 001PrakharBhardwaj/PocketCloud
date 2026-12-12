@@ -217,7 +217,9 @@ pub fn is_online(last_seen: i64, now: i64) -> bool {
 
 /// A BLAKE3 digest written as 64 lowercase hex characters.
 pub fn is_valid_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Parse sizes like `500MB`, `1.5GB`, `2TB` or plain bytes. Units are powers of 1024.

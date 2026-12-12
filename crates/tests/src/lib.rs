@@ -1,0 +1,318 @@
+//! Test harness: runs a real coordinator and real device nodes in one process.
+//!
+//! Each device gets its own temporary home folder and its own port, exactly as
+//! if it were a separate phone or laptop. Timers are shortened so tests that
+//! involve heartbeats and offline detection finish in seconds.
+
+use pocketcloud::api::Coordinator;
+use pocketcloud::commands;
+use pocketcloud::config::Home;
+use pocketcloud::node::{self, NodeOptions};
+use pocketcloud_coordinator::{AppState, Settings};
+use pocketcloud_proto::*;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+pub const PASSWORD: &str = "correct-horse-battery";
+pub const EMAIL: &str = "me@example.com";
+/// Devices send heartbeats this often in tests.
+pub const HEARTBEAT: Duration = Duration::from_millis(150);
+/// Devices count as offline after this many seconds of silence in tests.
+pub const OFFLINE_AFTER_SECS: i64 = 2;
+
+/// Settings the test coordinator runs with.
+pub fn test_settings() -> Settings {
+    Settings {
+        offline_after_secs: OFFLINE_AFTER_SECS,
+    }
+}
+
+/// A running coordinator with its own database.
+pub struct Cloud {
+    pub url: String,
+    pub dir: TempDir,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Cloud {
+    pub async fn start() -> Cloud {
+        Self::start_with(test_settings()).await
+    }
+
+    pub async fn start_with(settings: Settings) -> Cloud {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("coordinator.db");
+        let pool = pocketcloud_coordinator::open_db(db.to_str().unwrap())
+            .await
+            .expect("open db");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(pocketcloud_coordinator::serve(
+            listener,
+            AppState::new(pool, settings),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        Cloud {
+            url,
+            dir,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// Create the account (on a home folder that is not a device).
+    pub async fn signup(&self) {
+        let home = Home::new(Some(self.dir.path().join("signup-home"))).unwrap();
+        commands::auth(&home, self.url.clone(), EMAIL.into(), Some(PASSWORD.into()), true)
+            .await
+            .expect("signup");
+    }
+
+    /// Sign in on a new device, register it, and start its storage node.
+    pub async fn device(&self, name: &str, quota: &str) -> Device {
+        let mut device = self.registered_device(name, quota).await;
+        device.start().await;
+        device
+    }
+
+    /// Sign in on a new device and register it, without starting its node.
+    pub async fn registered_device(&self, name: &str, quota: &str) -> Device {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = Home::new(Some(dir.path().to_path_buf())).unwrap();
+        commands::auth(
+            &home,
+            self.url.clone(),
+            EMAIL.into(),
+            Some(PASSWORD.into()),
+            false,
+        )
+        .await
+        .expect("login");
+        let port = free_port();
+        let listen = format!("127.0.0.1:{port}");
+        commands::register(
+            &home,
+            name.into(),
+            "test".into(),
+            quota.into(),
+            listen.clone(),
+            Some(format!("http://{listen}")),
+        )
+        .await
+        .expect("register");
+        Device {
+            name: name.into(),
+            home,
+            port,
+            dir,
+            running: None,
+            cloud_url: self.url.clone(),
+        }
+    }
+
+    /// An API client acting as the account owner.
+    pub async fn owner(&self) -> Coordinator {
+        let api = Coordinator::new(&self.url, None);
+        let resp: TokenResponse = api
+            .post(
+                "/api/login",
+                &AuthRequest {
+                    email: EMAIL.into(),
+                    password: PASSWORD.into(),
+                },
+            )
+            .await
+            .expect("login");
+        Coordinator::new(&self.url, Some(resp.token))
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+
+/// A simulated device: its own home folder, port and storage node.
+pub struct Device {
+    pub name: String,
+    pub home: Home,
+    pub port: u16,
+    pub dir: TempDir,
+    pub cloud_url: String,
+    running: Option<(oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>)>,
+}
+
+impl Device {
+    /// Start the storage node and wait until the coordinator sees it online.
+    pub async fn start(&mut self) {
+        assert!(self.running.is_none(), "{} is already running", self.name);
+        let config = self.home.load().expect("config");
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(([127, 0, 0, 1], self.port).into())
+            .expect("bind device port");
+        let listener = socket.listen(64).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let options = NodeOptions {
+            listener: Some(listener),
+            heartbeat_interval: HEARTBEAT,
+            shutdown: Some(Box::pin(async {
+                let _ = stopped.await;
+            })),
+        };
+        let task = tokio::spawn(node::run(self.home.clone(), config, options));
+        self.running = Some((stop, task));
+        let name = self.name.clone();
+        let api = self.client();
+        wait_for(&format!("{name} to come online"), || {
+            let api = api.clone();
+            let name = name.clone();
+            async move {
+                let devices: Vec<DeviceInfo> = api.get("/api/devices").await.ok()?;
+                devices.iter().find(|d| d.name == name && d.online).map(|_| ())
+            }
+        })
+        .await;
+    }
+
+    /// Shut the node down cleanly (it tells the coordinator it is going offline).
+    pub async fn stop(&mut self) -> anyhow::Result<()> {
+        let (stop, task) = self.running.take().expect("device is not running");
+        let _ = stop.send(());
+        task.await.expect("node task panicked")
+    }
+
+    /// Simulate a crash or a dead battery: the node vanishes without saying goodbye.
+    pub async fn kill(&mut self) {
+        let (_stop, task) = self.running.take().expect("device is not running");
+        task.abort();
+        let _ = task.await;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.as_ref().is_some_and(|(_, t)| !t.is_finished())
+    }
+
+    /// Wait for the node task to end by itself (e.g. after the device is removed).
+    pub async fn wait_exit(&mut self) -> anyhow::Result<()> {
+        let (_stop, task) = self.running.take().expect("device is not running");
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("node did not exit")
+            .expect("node task panicked")
+    }
+
+    /// An API client using this device's own credentials.
+    pub fn client(&self) -> Coordinator {
+        commands::user_client(&self.home.load().expect("config")).expect("client")
+    }
+
+    /// Ids of the files physically stored on this device.
+    pub fn stored_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = std::fs::read_dir(self.home.blobs())
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort();
+        ids
+    }
+
+    pub fn blob_path(&self, file_id: &str) -> PathBuf {
+        self.home.blobs().join(file_id)
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.running {
+            task.abort();
+        }
+    }
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Poll until `check` returns `Some`, failing the test after 10 seconds.
+pub async fn wait_for<T, F, Fut>(what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(v) = check().await {
+            return v;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Write a file of `len` pseudo-random bytes (deterministic per `seed`).
+pub fn make_file(dir: &Path, name: &str, len: usize, seed: u64) -> PathBuf {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let data: Vec<u8> = (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let path = dir.join(name);
+    std::fs::write(&path, data).unwrap();
+    path
+}
+
+pub async fn files(api: &Coordinator) -> Vec<FileInfo> {
+    api.get("/api/files").await.expect("list files")
+}
+
+pub async fn devices(api: &Coordinator) -> Vec<DeviceInfo> {
+    api.get("/api/devices").await.expect("list devices")
+}
+
+pub async fn file_named(api: &Coordinator, name: &str) -> FileInfo {
+    files(api)
+        .await
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no file named {name}"))
+}
+
+/// The error message of a failed command, for asserting on what users see.
+pub fn err_text<T: std::fmt::Debug>(r: anyhow::Result<T>) -> String {
+    format!("{:#}", r.expect_err("expected an error"))
+}

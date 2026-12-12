@@ -66,8 +66,12 @@ impl Home {
 
     pub fn load(&self) -> anyhow::Result<Config> {
         let path = self.config_path();
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("no PocketCloud setup in {} (run `pocketcloud signup` or `login` first)", self.root.display()))?;
+        let text = std::fs::read_to_string(&path).with_context(|| {
+            format!(
+                "no PocketCloud setup in {} (run `pocketcloud signup` or `login` first)",
+                self.root.display()
+            )
+        })?;
         serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))
     }
 

@@ -15,7 +15,11 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(base: &str, token: Option<String>) -> Self {
-        Self { base: base.trim_end_matches('/').to_string(), token, http: http_client() }
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            http: http_client(),
+        }
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {

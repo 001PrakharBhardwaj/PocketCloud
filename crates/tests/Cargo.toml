@@ -1,0 +1,15 @@
+[package]
+name = "pocketcloud-tests"
+description = "End-to-end tests: a real coordinator and several devices in one process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pocketcloud = { path = "../node" }
+pocketcloud-coordinator = { path = "../coordinator" }
+pocketcloud-proto = { workspace = true }
+anyhow = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }

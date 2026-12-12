@@ -1,0 +1,45 @@
+//! HTTP API of the coordinator.
+//!
+//! The coordinator is the control plane: it knows *where* every file lives and
+//! which devices are online, and it hands out tickets that let one device talk
+//! to another. File bytes travel directly between devices and never pass here.
+
+mod accounts;
+mod devices;
+mod files;
+
+pub use files::janitor;
+
+use crate::AppState;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use pocketcloud_proto::OkResponse;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/signup", post(accounts::signup))
+        .route("/api/login", post(accounts::login))
+        .route(
+            "/api/devices",
+            get(devices::list_devices).post(devices::register_device),
+        )
+        .route("/api/devices/heartbeat", post(devices::heartbeat))
+        .route("/api/devices/offline", post(devices::go_offline))
+        .route("/api/ops/ack", post(devices::ack_ops))
+        .route("/api/files", get(files::list_files))
+        .route("/api/files/{id}", delete(files::delete_file))
+        .route("/api/files/{id}/download", post(files::create_download))
+        .route("/api/files/{id}/commit", post(files::commit_file))
+        .route("/api/uploads", post(files::create_upload))
+        .route("/api/tickets/redeem", post(files::redeem_ticket))
+        .with_state(state)
+}
+
+pub(crate) fn ok() -> Json<OkResponse> {
+    Json(OkResponse { ok: true })
+}
+
+pub(crate) fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(e) if e.is_unique_violation())
+}

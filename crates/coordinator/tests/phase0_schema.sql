@@ -1,3 +1,4 @@
+-- Frozen copy of the schema Phase 0 created. Used only to test upgrades. Do not edit.
 -- PocketCloud coordinator schema. Holds metadata only: file bytes never live here.
 
 CREATE TABLE IF NOT EXISTS users (

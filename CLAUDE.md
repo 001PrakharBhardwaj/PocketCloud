@@ -1,0 +1,48 @@
+# PocketCloud: notes for Claude
+
+PocketCloud turns the devices a person already owns (phones, laptops, an old
+Android in a drawer) into one private cloud. Each device lends some storage;
+together they appear as one library. The owner picks which device stores each
+file and can open any file from any device.
+
+## Product rules (do not break these)
+
+- **Every device is an equal peer.** Any device can store files, serve them, and browse the whole library. No device is "the server".
+- **The user chooses the storage device** for every upload, seeing each device's free space.
+- **Exactly one physical copy per file.** No replication or redundancy (yet). A move between devices is copy → verify → switch → delete the old copy.
+- **Original quality, byte for byte.** Never compress or transcode. Every transfer is verified with BLAKE3.
+- **Offline-aware.** Files on an offline device stay listed, marked unavailable. Work for an offline device (e.g. deletes) is queued and applied when it reconnects.
+- **The coordinator never stores or relays file contents.** It holds metadata only: accounts, devices, the file index, presence, tickets, queued work.
+- **The user's own platform limits are stated honestly.** iOS cannot run a background server, so files on an iPhone are reachable only while the app is open there.
+
+## Architecture
+
+- `crates/proto`: wire types shared by every component, plus small helpers (sizes, hashes, time). Change it carefully: it is the contract.
+- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files).
+- `crates/node`: the `pocketcloud` app every device runs. A library (`commands`, `node`, `api`, `config`) plus a thin CLI `main.rs`. `node.rs` is the storage node: it accepts and serves files over HTTP after checking tickets with the coordinator, sends heartbeats, and runs queued work.
+- `crates/tests`: end-to-end tests. `src/lib.rs` is a harness that runs a real coordinator and several real devices in one process (temp folders, fast timers).
+- `scripts/demo.sh`: human-readable end-to-end demo with three simulated devices.
+
+Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/api/files/{id}/download`), then talks directly to the storage device, which redeems the ticket with the coordinator before moving any bytes. Uploads are reserve → stream and verify → commit.
+
+## Working rules
+
+- Build and check before every commit:
+  ```bash
+  cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && ./scripts/demo.sh
+  ```
+- **Every feature needs end-to-end tests** in `crates/tests/tests/`, including failure paths (offline devices, races, bad input).
+- **Database changes go in a new numbered file** in `crates/coordinator/migrations/`. Never edit a migration that has been committed: databases in the wild have already applied it. `crates/coordinator/tests/migrations.rs` checks that a Phase 0 database upgrades with its data intact.
+- The user's laptop runs **Windows**, and CI runs on Linux, Windows and macOS. Guard platform-specific code with `cfg`. Check Windows locally with `cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings` (needs `gcc-mingw-w64-x86-64`).
+- Error messages are for end users: say what happened and what to do, in plain words.
+- File ids are UUIDs and are validated before touching disk. Never build a path from unvalidated input.
+
+## Roadmap
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Storage model, coordinator, CLI node, demo | done |
+| 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage (inventory); account security (sessions, logout, password change, login rate limits); migrations, test harness, CI | in progress |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; resumable chunked transfers | |
+| 3 | Flutter apps (Android, iOS, Windows, macOS, Linux) with a Rust core; Android foreground-service node; thumbnails | |
+| 4 | Encryption at rest; queued uploads to offline devices | |

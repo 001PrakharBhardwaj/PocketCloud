@@ -16,7 +16,9 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use futures::StreamExt;
 use pocketcloud_proto::*;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -39,7 +41,10 @@ impl IntoResponse for NodeError {
 impl From<std::io::Error> for NodeError {
     fn from(e: std::io::Error) -> Self {
         tracing::error!("storage error: {e}");
-        NodeError(StatusCode::INTERNAL_SERVER_ERROR, "storage error on device".into())
+        NodeError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage error on device".into(),
+        )
     }
 }
 
@@ -52,11 +57,38 @@ fn checked_id(id: &str) -> NodeResult<String> {
         .map_err(|_| NodeError(StatusCode::BAD_REQUEST, "invalid file id".into()))
 }
 
-pub async fn run(home: Home, config: Config) -> anyhow::Result<()> {
-    let device = config.device.clone().context("this device has not joined the cloud yet (run `pocketcloud register`)")?;
+/// How a storage node runs. The defaults are for real use; tests adjust them.
+pub struct NodeOptions {
+    /// A socket that is already bound. If `None`, the node binds its configured address.
+    pub listener: Option<tokio::net::TcpListener>,
+    /// How often to send a heartbeat (and pick up queued work).
+    pub heartbeat_interval: Duration,
+    /// Stops the node. If `None`, it runs until Ctrl-C or SIGTERM.
+    pub shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            listener: None,
+            heartbeat_interval: Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
+            shutdown: None,
+        }
+    }
+}
+
+pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Result<()> {
+    let device = config
+        .device
+        .clone()
+        .context("this device has not joined the cloud yet (run `pocketcloud register`)")?;
     home.ensure_dirs()?;
     let coordinator = Coordinator::new(&config.server, Some(device.token.clone()));
-    let state = Arc::new(NodeState { coordinator, blobs: home.blobs(), incoming: home.incoming() });
+    let state = Arc::new(NodeState {
+        coordinator,
+        blobs: home.blobs(),
+        incoming: home.incoming(),
+    });
 
     // Uploads cut off by an earlier shutdown can't be resumed in Phase 0.
     if let Ok(mut entries) = tokio::fs::read_dir(&state.incoming).await {
@@ -71,25 +103,45 @@ pub async fn run(home: Home, config: Config) -> anyhow::Result<()> {
         .layer(DefaultBodyLimit::disable())
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&device.listen)
-        .await
-        .with_context(|| format!("cannot listen on {}", device.listen))?;
+    let listener = match options.listener {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(&device.listen)
+            .await
+            .with_context(|| format!("cannot listen on {}", device.listen))?,
+    };
+    let shutdown = options.shutdown.unwrap_or_else(|| Box::pin(shutdown_signal()));
 
     println!("PocketCloud node '{}' is running", device.name);
     println!("  storing files in  {}", state.blobs.display());
     println!("  reachable at      {}", device.endpoint);
     println!("  press Ctrl-C to go offline");
 
-    let heartbeat = tokio::spawn(heartbeat_loop(state.clone(), device.clone()));
+    let heartbeat = AbortOnDrop(tokio::spawn(heartbeat_loop(
+        state.clone(),
+        device.clone(),
+        options.heartbeat_interval,
+    )));
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await?;
 
-    heartbeat.abort();
+    drop(heartbeat);
     // Tell the coordinator right away instead of waiting for the timeout.
     let _: Result<OkResponse, _> = state.coordinator.post_empty("/api/devices/offline").await;
-    println!("'{}' is now offline. Its files stay in the library and show as unavailable.", device.name);
+    println!(
+        "'{}' is now offline. Its files stay in the library and show as unavailable.",
+        device.name
+    );
     Ok(())
+}
+
+/// Stops a background task when the owner goes away, however it ends.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Ctrl-C, or SIGTERM from a service manager.
@@ -107,7 +159,7 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn heartbeat_loop(state: Arc<NodeState>, device: DeviceConfig) {
+async fn heartbeat_loop(state: Arc<NodeState>, device: DeviceConfig, interval: Duration) {
     let mut connected = None;
     loop {
         match heartbeat_once(&state, &device).await {
@@ -124,7 +176,7 @@ async fn heartbeat_loop(state: Arc<NodeState>, device: DeviceConfig) {
                 connected = Some(false);
             }
         }
-        tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+        tokio::time::sleep(interval).await;
     }
 }
 
@@ -132,7 +184,13 @@ async fn heartbeat_once(state: &NodeState, device: &DeviceConfig) -> anyhow::Res
     let disk_free_bytes = fs2::available_space(&state.blobs).unwrap_or(0);
     let resp: HeartbeatResponse = state
         .coordinator
-        .post("/api/devices/heartbeat", &HeartbeatRequest { endpoint: device.endpoint.clone(), disk_free_bytes })
+        .post(
+            "/api/devices/heartbeat",
+            &HeartbeatRequest {
+                endpoint: device.endpoint.clone(),
+                disk_free_bytes,
+            },
+        )
         .await?;
     if resp.ops.is_empty() {
         return Ok(());
@@ -141,40 +199,69 @@ async fn heartbeat_once(state: &NodeState, device: &DeviceConfig) -> anyhow::Res
     for op in resp.ops {
         match op.kind {
             OpKind::Delete => {
-                // An unparseable id cannot exist on disk, so acknowledge it.
-                if let Ok(id) = checked_id(&op.file_id) {
-                    for path in [state.blobs.join(&id), state.incoming.join(&id)] {
-                        match tokio::fs::remove_file(&path).await {
-                            Ok(()) => tracing::info!(file_id = %id, "deleted file"),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => {
-                                tracing::warn!("could not delete {}: {e}", path.display());
-                                continue;
-                            }
-                        }
-                    }
+                // An unparseable id cannot exist on disk, so there is nothing to delete.
+                let deleted = match checked_id(&op.file_id) {
+                    Ok(id) => delete_local(state, &id).await,
+                    Err(_) => true,
+                };
+                // Only report success; a failed delete is retried on the next heartbeat.
+                if deleted {
+                    done.push(op.id);
                 }
-                done.push(op.id);
             }
         }
     }
-    let _: OkResponse = state.coordinator.post("/api/ops/ack", &AckOpsRequest { op_ids: done }).await?;
+    if !done.is_empty() {
+        let _: OkResponse = state
+            .coordinator
+            .post("/api/ops/ack", &AckOpsRequest { op_ids: done })
+            .await?;
+    }
     Ok(())
 }
 
+/// Remove every local trace of a file. Returns false if something could not be removed.
+async fn delete_local(state: &NodeState, id: &str) -> bool {
+    let mut ok = true;
+    for path in [state.blobs.join(id), state.incoming.join(id)] {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => tracing::info!(file_id = %id, "deleted file"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("could not delete {}, will retry: {e}", path.display());
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
 /// Ask the coordinator whether the presented ticket allows this transfer.
-async fn authorize(state: &NodeState, headers: &HeaderMap, file_id: &str, kind: TicketKind) -> NodeResult<RedeemTicketResponse> {
+async fn authorize(
+    state: &NodeState,
+    headers: &HeaderMap,
+    file_id: &str,
+    kind: TicketKind,
+) -> NodeResult<RedeemTicketResponse> {
     let ticket = headers
         .get(TICKET_HEADER)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| NodeError(StatusCode::UNAUTHORIZED, "missing transfer ticket".into()))?;
     let info: RedeemTicketResponse = state
         .coordinator
-        .post("/api/tickets/redeem", &RedeemTicketRequest { ticket: ticket.to_string() })
+        .post(
+            "/api/tickets/redeem",
+            &RedeemTicketRequest {
+                ticket: ticket.to_string(),
+            },
+        )
         .await
         .map_err(|e| NodeError(StatusCode::FORBIDDEN, format!("{e:#}")))?;
     if info.file_id != file_id || info.kind != kind {
-        return Err(NodeError(StatusCode::FORBIDDEN, "ticket is not for this transfer".into()));
+        return Err(NodeError(
+            StatusCode::FORBIDDEN,
+            "ticket is not for this transfer".into(),
+        ));
     }
     Ok(info)
 }
@@ -192,7 +279,10 @@ async fn receive_file(
 
     let free = fs2::available_space(&state.blobs).unwrap_or(0);
     if info.size > free {
-        return Err(NodeError(StatusCode::INSUFFICIENT_STORAGE, "this device's disk is full".into()));
+        return Err(NodeError(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "this device's disk is full".into(),
+        ));
     }
 
     let tmp = state.incoming.join(&id);
@@ -206,11 +296,19 @@ async fn receive_file(
     tokio::fs::rename(&tmp, &dest).await?;
     let commit: anyhow::Result<OkResponse> = state
         .coordinator
-        .post(&format!("/api/files/{id}/commit"), &CommitRequest { blake3: info.blake3.clone() })
+        .post(
+            &format!("/api/files/{id}/commit"),
+            &CommitRequest {
+                blake3: info.blake3.clone(),
+            },
+        )
         .await;
     if let Err(e) = commit {
         let _ = tokio::fs::remove_file(&dest).await;
-        return Err(NodeError(StatusCode::BAD_GATEWAY, format!("could not confirm upload: {e:#}")));
+        return Err(NodeError(
+            StatusCode::BAD_GATEWAY,
+            format!("could not confirm upload: {e:#}"),
+        ));
     }
     tracing::info!(file_id = %id, size = info.size, "stored file");
     Ok(Json(OkResponse { ok: true }))
@@ -222,10 +320,14 @@ async fn write_verified(tmp: &std::path::Path, body: Body, info: &RedeemTicketRe
     let mut received: u64 = 0;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| NodeError(StatusCode::BAD_REQUEST, format!("upload interrupted: {e}")))?;
+        let chunk =
+            chunk.map_err(|e| NodeError(StatusCode::BAD_REQUEST, format!("upload interrupted: {e}")))?;
         received += chunk.len() as u64;
         if received > info.size {
-            return Err(NodeError(StatusCode::BAD_REQUEST, "more data than announced".into()));
+            return Err(NodeError(
+                StatusCode::BAD_REQUEST,
+                "more data than announced".into(),
+            ));
         }
         hasher.update(&chunk);
         file.write_all(&chunk).await?;
@@ -238,26 +340,39 @@ async fn write_verified(tmp: &std::path::Path, body: Body, info: &RedeemTicketRe
         ));
     }
     if hasher.finalize().to_hex().as_str() != info.blake3 {
-        return Err(NodeError(StatusCode::BAD_REQUEST, "content does not match its hash".into()));
+        return Err(NodeError(
+            StatusCode::BAD_REQUEST,
+            "content does not match its hash".into(),
+        ));
     }
     Ok(())
 }
 
 /// Serve an original file to another device.
-async fn send_file(State(state): State<Arc<NodeState>>, Path(id): Path<String>, headers: HeaderMap) -> NodeResult<Response> {
+async fn send_file(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> NodeResult<Response> {
     let id = checked_id(&id)?;
     let info = authorize(&state, &headers, &id, TicketKind::Download).await?;
     let path = state.blobs.join(&id);
     let file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(NodeError(StatusCode::NOT_FOUND, "the file is missing from this device".into()))
+            return Err(NodeError(
+                StatusCode::NOT_FOUND,
+                "the file is missing from this device".into(),
+            ))
         }
         Err(e) => return Err(e.into()),
     };
     let len = file.metadata().await?.len();
     if len != info.size {
-        return Err(NodeError(StatusCode::CONFLICT, "the stored copy has the wrong size".into()));
+        return Err(NodeError(
+            StatusCode::CONFLICT,
+            "the stored copy has the wrong size".into(),
+        ));
     }
     Ok((
         [
