@@ -12,8 +12,9 @@ device keeps each file, and you can open any file from any device.
 - **Offline-aware.** Files on a switched-off device stay in the library, marked unavailable, and come back when it reconnects.
 - **Your bytes never touch the server.** The coordinator only keeps the index. Files move directly between your devices.
 
-> Status: **Phase 0**, a working command-line prototype of the full storage model.
-> Mobile and desktop apps and NAT-traversing P2P come next (see the [roadmap](#roadmap)).
+> Status: **Phase 1 complete**: a working command-line version with folders, device
+> management, moving files between devices, self-checking storage and account security.
+> NAT-traversing P2P and mobile and desktop apps come next (see the [roadmap](#roadmap)).
 
 ## How it works
 
@@ -44,14 +45,21 @@ device keeps each file, and you can open any file from any device.
 
 **Deleting** works even if the storage device is off. The file leaves the library immediately, and a delete is queued for the device. It removes the bytes on its next heartbeat after reconnecting.
 
+**Moving a file to another device** (`relocate photo.jpg --to laptop`) keeps exactly one copy at every step: the new device pulls the file directly from the old one, verifies it, and only then does the library switch over and the old copy get deleted. If anything fails along the way, the file simply stays where it was.
+
+**Folders are virtual.** Renaming or moving a file in the library (`mv`) never moves bytes between devices.
+
+**Self-checking storage.** Every minute each device compares its disk with the library. A file that has gone missing (an SD card swapped, a folder restored from backup) is flagged as *missing* and comes back by itself if the bytes reappear. A file the library doesn't know about is set aside for a week, never deleted on the spot.
+
 ## Project layout
 
 ```
 crates/
   proto/         shared API types (the contract between all parts)
   coordinator/   control plane: axum + SQLite
-    src/schema.sql   users, sessions, devices, files, tickets, pending_ops
+    migrations/  numbered database migrations (applied automatically on start)
   node/          `pocketcloud`, the app every device runs (client + storage node)
+  tests/         end-to-end tests: a real coordinator and several devices in one process
 scripts/demo.sh  end-to-end demo with three simulated devices
 ```
 
@@ -66,15 +74,23 @@ devices on one machine and checks every behaviour:
 
 It verifies:
 - uploads to a chosen device, with exactly one copy
+- folders, and renaming or moving files without moving bytes
 - downloads that are byte-identical to the original
 - quota enforcement
 - offline devices shown as unavailable
 - deletes queued while a device is offline and applied when it reconnects
+- renaming devices and changing how much storage they lend
+- moving a file between devices, and retiring a device after moving its files off
+- the health check (`status`)
+- changing the password: old sign-ins end, devices stay connected
 - forged or missing tickets refused
+
+The full test suite (`cargo test --workspace`) also covers the failure cases:
+devices going offline mid-move, corrupt or missing files, races, and password guessing.
 
 ## Use it on your real devices
 
-Phase 0 devices reach each other over HTTP. This works on the same Wi-Fi, or anywhere
+Devices currently reach each other over HTTP. This works on the same Wi-Fi, or anywhere
 if your devices share a private network such as [Tailscale](https://tailscale.com)
 (encrypted, free for personal use). On Android, run the node inside
 [Termux](https://termux.dev). iPhones join natively once the app exists (Phase 3).
@@ -118,22 +134,53 @@ pocketcloud get IMG_2041.HEIC             # download the original, from wherever
 pocketcloud rm IMG_2041.HEIC
 ```
 
+Folders and moving files:
+
+```bash
+pocketcloud mkdir Photos/2026
+pocketcloud put beach.jpg --to android --into Photos/2026
+pocketcloud ls Photos -r                  # everything under a folder
+pocketcloud mv Photos/2026/beach.jpg Photos/goa.jpg   # rename or move in the library
+pocketcloud relocate Photos --to laptop   # move where the bytes are stored
+```
+
+Managing devices and checking health:
+
+```bash
+pocketcloud device rename android old-phone
+pocketcloud device quota laptop 200GB
+pocketcloud device remove old-phone --move-files-to laptop   # retire a device safely
+pocketcloud device remove stolen-phone --lost                # it's gone: mark its files lost
+pocketcloud status                        # devices, files, anything that needs attention
+```
+
+Your account:
+
+```bash
+pocketcloud sessions                      # where you're signed in
+pocketcloud sessions revoke 6784          # end a sign-in (id prefix is enough)
+pocketcloud passwd                        # signs out your other sign-ins; devices stay connected
+pocketcloud logout
+```
+
 Each device keeps its settings and stored files in `~/.pocketcloud` (override with `--home`).
 
-## Security model (Phase 0)
+## Security model
 
 - Passwords are hashed with Argon2. Session, device and ticket tokens are random 256-bit values, and only their hashes are stored.
+- Sign-ins expire after 30 days without use and can be listed and ended from any device. Changing the password ends every other sign-in. Devices have their own keys, which stop working the moment a device is removed.
+- Failed sign-ins are limited per account (5 per 15 minutes) and per network address (30), and new accounts per address (5). Unknown emails take as long to reject as wrong passwords.
 - A device serves or accepts a file only with a ticket the coordinator issued **for that device and that file**. Tickets expire (10 minutes for downloads, 1 hour for uploads).
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
-- **Not yet:** encryption in transit without Tailscale, and encryption at rest. Use Phase 0 on a trusted network or over Tailscale until Phase 2.
+- **Not yet:** encryption in transit without Tailscale, and encryption at rest. Use PocketCloud on a trusted network or over Tailscale until Phase 2. If the coordinator sits behind a reverse proxy, the per-address limits see the proxy's address.
 
 ## Roadmap
 
 | Phase | Goal | State |
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
-| 1 | Coordinator hardening: PostgreSQL option, rate limits, device revocation, file moves between devices, folders | next |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | |
+| 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | next |
 | 3 | Apps: Flutter UI for Android, iOS, Windows, macOS and Linux with a Rust core; Android foreground-service node; thumbnails | |
 | 4 | Encryption at rest, queued uploads to offline devices, background sync on iOS where possible | |
 | later | Optional replication, sharing links, web client | |

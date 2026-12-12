@@ -18,7 +18,7 @@ file and can open any file from any device.
 ## Architecture
 
 - `crates/proto`: wire types shared by every component, plus small helpers (sizes, hashes, time). Change it carefully: it is the contract.
-- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files, folders, relocations, inventory).
+- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files, folders, relocations, inventory); `limits.rs` rate-limits sign-in attempts in memory.
 - `crates/node`: the `pocketcloud` app every device runs. A library (`commands`, `node`, `api`, `config`) plus a thin CLI `main.rs`. `node.rs` is the storage node: it accepts and serves files over HTTP after checking tickets with the coordinator, sends heartbeats, and runs queued work.
 - `crates/tests`: end-to-end tests. `src/lib.rs` is a harness that runs a real coordinator and several real devices in one process (temp folders, fast timers).
 - `scripts/demo.sh`: human-readable end-to-end demo with three simulated devices.
@@ -42,7 +42,7 @@ Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/a
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, demo | done |
-| 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage (inventory); account security (sessions, logout, password change, login rate limits); migrations, test harness, CI | in progress |
+| 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage (inventory); account security (sessions, logout, password change, login rate limits); migrations, test harness, CI | done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC via iroh) so devices connect across any network; resumable chunked transfers | |
 | 3 | Flutter apps (Android, iOS, Windows, macOS, Linux) with a Rust core; Android foreground-service node; thumbnails | |
 | 4 | Encryption at rest; queued uploads to offline devices | |
