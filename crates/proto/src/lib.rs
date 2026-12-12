@@ -97,7 +97,13 @@ pub struct HeartbeatResponse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OpKind {
+    /// Delete the local copy of a file.
     Delete,
+    /// Fetch a file from another device as part of moving it here.
+    Fetch,
+    /// Work this version doesn't know about. Ignored (and not acknowledged).
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +111,9 @@ pub struct PendingOp {
     pub id: i64,
     pub kind: OpKind,
     pub file_id: String,
+    /// For [`OpKind::Fetch`]: the move this fetch belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relocation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +189,9 @@ pub struct FileInfo {
     pub host_last_seen: i64,
     /// True when the file can be downloaded right now.
     pub available: bool,
+    /// Name of the device the file is being moved to, while a move is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving_to: Option<String>,
     pub created_at: i64,
 }
 
@@ -190,6 +202,53 @@ pub struct UpdateFileRequest {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<String>,
+}
+
+/// Ask for a file to be moved to another device (keeping exactly one copy).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocateRequest {
+    pub target_device_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelocationState {
+    /// Waiting for, or in the middle of, the transfer.
+    Pending,
+    /// The file now lives on the target device.
+    Done,
+    /// The move didn't happen; the file is still where it was.
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocationInfo {
+    pub id: String,
+    pub file_id: String,
+    pub file_name: String,
+    pub size: u64,
+    pub source_device_name: String,
+    pub target_device_name: String,
+    pub state: RelocationState,
+    /// Why it failed, for [`RelocationState::Failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: i64,
+}
+
+/// Where the target device fetches a file from during a move.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocationSource {
+    pub file_id: String,
+    pub endpoint: String,
+    pub ticket: String,
+    pub size: u64,
+    pub blake3: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelocationFailure {
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

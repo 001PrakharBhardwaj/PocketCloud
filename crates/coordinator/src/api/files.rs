@@ -28,6 +28,7 @@ pub(crate) struct FileRow {
     host_device_name: String,
     host_last_seen: i64,
     host_signed_off: i64,
+    moving_to: Option<String>,
     created_at: i64,
 }
 
@@ -47,6 +48,7 @@ impl FileRow {
             host_online,
             host_last_seen: self.host_last_seen,
             available: state == FileState::Available && host_online,
+            moving_to: self.moving_to,
             created_at: self.created_at,
         }
     }
@@ -54,8 +56,12 @@ impl FileRow {
 
 pub(crate) const FILE_SELECT: &str = "
     SELECT f.id, f.name, f.size, f.blake3, f.state, f.folder_id, f.host_device_id, f.created_at,
-           d.name AS host_device_name, d.last_seen AS host_last_seen, d.signed_off AS host_signed_off
-    FROM files f JOIN devices d ON d.id = f.host_device_id";
+           d.name AS host_device_name, d.last_seen AS host_last_seen, d.signed_off AS host_signed_off,
+           t.name AS moving_to
+    FROM files f
+    JOIN devices d ON d.id = f.host_device_id
+    LEFT JOIN relocations r ON r.file_id = f.id AND r.state = 'pending'
+    LEFT JOIN devices t ON t.id = r.target_device_id";
 
 /// A file the user can see (deleted files are gone from their point of view).
 pub(crate) async fn file_for_user(st: &AppState, user_id: &str, file_id: &str) -> AppResult<FileInfo> {
@@ -305,6 +311,7 @@ pub(crate) async fn remove_file(conn: &mut SqliteConnection, file_id: &str) -> A
             .fetch_optional(&mut *conn)
             .await?;
     let Some((state, host)) = row else { return Ok(()) };
+    super::relocations::cancel_for_file(conn, file_id, "the file was deleted").await?;
     sqlx::query("DELETE FROM tickets WHERE file_id = ?")
         .bind(file_id)
         .execute(&mut *conn)
@@ -392,6 +399,7 @@ pub async fn janitor(st: AppState) {
 }
 
 async fn janitor_pass(pool: &SqlitePool, now: i64, abandon_after: i64) -> AppResult<()> {
+    super::relocations::expire(pool, now).await?;
     sqlx::query("DELETE FROM tickets WHERE expires_at <= ?")
         .bind(now)
         .execute(pool)

@@ -56,7 +56,9 @@ const DEVICE_SELECT: &str = "
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
                 AND f.state IN ('available', 'deleting')), 0) AS used_bytes,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
-                AND f.state = 'pending'), 0) AS reserved_bytes
+                AND f.state = 'pending'), 0)
+      + COALESCE((SELECT SUM(size) FROM relocations r WHERE r.target_device_id = d.id
+                AND r.state = 'pending'), 0) AS reserved_bytes
     FROM devices d
     WHERE d.removed_at IS NULL";
 
@@ -224,6 +226,7 @@ pub(crate) async fn remove_device(
 
 /// Detach a departing device from every file and job. Returns how many files became lost.
 async fn forget_device_files(conn: &mut SqliteConnection, device_id: &str) -> AppResult<u64> {
+    super::relocations::cancel_for_device(conn, device_id, "a device in the move was removed").await?;
     // Its finished files can't be reached any more: keep them listed, marked lost.
     let lost =
         sqlx::query("UPDATE files SET state = 'lost' WHERE host_device_id = ? AND state = 'available'")
@@ -262,20 +265,26 @@ pub(crate) async fn heartbeat(
     .bind(&device.device_id)
     .execute(&st.pool)
     .await?;
-    let rows: Vec<(i64, String, String)> =
-        sqlx::query_as("SELECT id, kind, file_id FROM pending_ops WHERE device_id = ? ORDER BY id")
-            .bind(&device.device_id)
-            .fetch_all(&st.pool)
-            .await?;
+    let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, kind, file_id, relocation_id FROM pending_ops WHERE device_id = ? ORDER BY id",
+    )
+    .bind(&device.device_id)
+    .fetch_all(&st.pool)
+    .await?;
     let ops = rows
         .into_iter()
-        .filter_map(|(id, kind, file_id)| match kind.as_str() {
-            "delete" => Some(PendingOp {
+        .map(|(id, kind, file_id, relocation_id)| {
+            let kind = match kind.as_str() {
+                "delete" => OpKind::Delete,
+                "fetch" => OpKind::Fetch,
+                _ => OpKind::Unknown,
+            };
+            PendingOp {
                 id,
-                kind: OpKind::Delete,
+                kind,
                 file_id,
-            }),
-            _ => None,
+                relocation_id,
+            }
         })
         .collect();
     Ok(Json(HeartbeatResponse { ops }))

@@ -236,6 +236,7 @@ mod tests {
             host_online: true,
             host_last_seen: 0,
             available: true,
+            moving_to: None,
             created_at: 0,
         }
     }

@@ -295,13 +295,14 @@ pub fn find_folder(lib: &Library, path: &str) -> anyhow::Result<String> {
 }
 
 /// How a file's state reads in listings.
-pub fn status_text(f: &FileInfo) -> &'static str {
-    match f.state {
-        FileState::Pending => "uploading",
-        FileState::Deleting => "deleting",
-        FileState::Available if f.host_online => "available",
-        FileState::Available => "unavailable (device offline)",
-        FileState::Lost => "lost (device removed)",
+pub fn status_text(f: &FileInfo) -> String {
+    match (f.state, &f.moving_to) {
+        (FileState::Pending, _) => "uploading".into(),
+        (FileState::Deleting, _) => "deleting".into(),
+        (FileState::Available, Some(to)) if f.host_online => format!("available, moving to {to}"),
+        (FileState::Available, None) if f.host_online => "available".into(),
+        (FileState::Available, _) => "unavailable (device offline)".into(),
+        (FileState::Lost, _) => "lost (device removed)".into(),
     }
 }
 
@@ -310,7 +311,7 @@ fn file_row(name: String, f: &FileInfo) -> Vec<String> {
         name,
         human_bytes(f.size),
         f.host_device_name.clone(),
-        status_text(f).to_string(),
+        status_text(f),
         f.id[..8].to_string(),
     ]
 }
@@ -782,12 +783,188 @@ pub async fn device_quota(home: &Home, name: String, quota: String) -> anyhow::R
     Ok(())
 }
 
+/// How often to check on moves while waiting for them.
+const MOVE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Start moving each file to `target`, then (if `wait`) wait for every move to
+/// finish. Returns how many files ended up on `target`, and the failures.
+async fn move_files(
+    api: &Coordinator,
+    lib: &Library,
+    files: &[&FileInfo],
+    target: &DeviceInfo,
+    wait: bool,
+) -> anyhow::Result<(usize, Vec<String>)> {
+    let mut failures = Vec::new();
+    let mut started: Vec<(String, RelocationInfo)> = Vec::new();
+    for file in files {
+        let path = lib.file_path(file);
+        let req = RelocateRequest {
+            target_device_id: target.id.clone(),
+        };
+        match api
+            .post::<_, RelocationInfo>(&format!("/api/files/{}/relocate", file.id), &req)
+            .await
+        {
+            Ok(r) => started.push((path, r)),
+            Err(e) => failures.push(format!("{path}: {e:#}")),
+        }
+    }
+    if !wait {
+        for (path, _) in &started {
+            println!("Moving '{path}' to '{}'.", target.name);
+        }
+        return Ok((0, failures));
+    }
+    let mut moved = 0;
+    let mut waiting = started;
+    while !waiting.is_empty() {
+        tokio::time::sleep(MOVE_POLL).await;
+        let mut still = Vec::new();
+        for (path, r) in waiting {
+            let now: RelocationInfo = api.get(&format!("/api/relocations/{}", r.id)).await?;
+            match now.state {
+                RelocationState::Pending => still.push((path, now)),
+                RelocationState::Done => {
+                    moved += 1;
+                    println!("Moved '{path}' ({}) to '{}'.", human_bytes(now.size), target.name);
+                }
+                RelocationState::Failed => failures.push(format!(
+                    "{path}: {}",
+                    now.error.unwrap_or_else(|| "the move failed".into())
+                )),
+            }
+        }
+        waiting = still;
+    }
+    Ok((moved, failures))
+}
+
+fn print_failures(failures: &[String]) {
+    if !failures.is_empty() {
+        println!("Not moved (each file is still where it was):");
+        for f in failures {
+            println!("  {f}");
+        }
+    }
+}
+
+/// Move a file, or every file in a folder, to another device. The library
+/// doesn't change; only where the bytes are stored.
+pub async fn relocate(home: &Home, query: String, to: String, wait: bool) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
+    let target = find_device(&config, &devices, &to)?;
+    let lib = library(&api).await?;
+    let candidates: Vec<&FileInfo> = match find(&lib, &query)? {
+        Entry::File(f) => {
+            if f.host_device_id == target.id {
+                bail!("'{}' is already on '{}'", lib.file_path(f), target.name);
+            }
+            vec![f]
+        }
+        Entry::Root => lib.files.iter().collect(),
+        Entry::Folder(folder) => lib.files_under(&folder.id),
+    };
+    let files: Vec<&FileInfo> = candidates
+        .into_iter()
+        .filter(|f| f.host_device_id != target.id)
+        .collect();
+    if files.is_empty() {
+        println!("Everything there is already on '{}'.", target.name);
+        return Ok(());
+    }
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    if files.len() > 1 && total > target.free_bytes {
+        bail!(
+            "not enough space on '{}': these {} need {}, but only {} is free for PocketCloud",
+            target.name,
+            plural(files.len(), "file"),
+            human_bytes(total),
+            human_bytes(target.free_bytes)
+        );
+    }
+    let (moved, failures) = move_files(&api, &lib, &files, target, wait).await?;
+    if files.len() == 1 && !failures.is_empty() {
+        bail!("couldn't move {}", failures[0]);
+    }
+    if wait && files.len() > 1 {
+        println!("Moved {} to '{}'.", plural(moved, "file"), target.name);
+    }
+    print_failures(&failures);
+    if !failures.is_empty() {
+        bail!("{} could not be moved", plural(failures.len(), "file"));
+    }
+    if !wait {
+        println!("Check progress with `pocketcloud ls`.");
+    }
+    Ok(())
+}
+
 /// Take a device out of the cloud and revoke its access.
-pub async fn device_remove(home: &Home, name: String, lost: bool) -> anyhow::Result<()> {
+pub async fn device_remove(
+    home: &Home,
+    name: String,
+    lost: bool,
+    move_files_to: Option<String>,
+) -> anyhow::Result<()> {
     let config = home.load()?;
     let api = user_client(&config)?;
     let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
     let device = find_device(&config, &devices, &name)?;
+    if let Some(to) = move_files_to {
+        if lost {
+            bail!("use either --lost or --move-files-to, not both");
+        }
+        let target = find_device(&config, &devices, &to)?;
+        if target.id == device.id {
+            bail!("pick a different device to move '{}'s files to", device.name);
+        }
+        let lib = library(&api).await?;
+        let files: Vec<&FileInfo> = lib
+            .files
+            .iter()
+            .filter(|f| f.host_device_id == device.id)
+            .collect();
+        if files.iter().any(|f| f.state == FileState::Pending) {
+            bail!(
+                "a file is still uploading to '{}'; wait for it to finish and try again",
+                device.name
+            );
+        }
+        let files: Vec<&FileInfo> = files
+            .into_iter()
+            .filter(|f| f.state == FileState::Available)
+            .collect();
+        if !files.is_empty() {
+            let total: u64 = files.iter().map(|f| f.size).sum();
+            if total > target.free_bytes {
+                bail!(
+                    "not enough space on '{}': the {} on '{}' need {}, but only {} is free for PocketCloud",
+                    target.name,
+                    plural(files.len(), "file"),
+                    device.name,
+                    human_bytes(total),
+                    human_bytes(target.free_bytes)
+                );
+            }
+            println!(
+                "Moving {} from '{}' to '{}'...",
+                plural(files.len(), "file"),
+                device.name,
+                target.name
+            );
+            let (_, failures) = move_files(&api, &lib, &files, target, true).await?;
+            if !failures.is_empty() {
+                print_failures(&failures);
+                bail!(
+                    "'{}' was not removed, because some of its files could not be moved",
+                    device.name
+                );
+            }
+        }
+    }
     let query = if lost { "?lost=true" } else { "" };
     let resp: RemoveDeviceResponse = api.delete(&format!("/api/devices/{}{query}", device.id)).await?;
     println!(
@@ -834,6 +1011,7 @@ mod tests {
             host_online: true,
             host_last_seen: 0,
             available: true,
+            moving_to: None,
             created_at: 0,
         }
     }

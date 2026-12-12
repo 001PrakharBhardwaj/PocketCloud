@@ -94,7 +94,7 @@ async fn remove_empty_device_and_rejoin() {
     let mut iphone = cloud.device("iphone", "1GB").await;
     let old_client = iphone.client();
 
-    commands::device_remove(&laptop.home, "iphone".into(), false)
+    commands::device_remove(&laptop.home, "iphone".into(), false, None)
         .await
         .unwrap();
     let msg = format!("{:#}", iphone.wait_exit().await.unwrap_err());
@@ -125,7 +125,7 @@ async fn removing_a_device_with_files_needs_a_decision() {
     let android = cloud.device("android", "1GB").await;
     upload(&laptop, "android", None, "a.jpg", 100).await;
 
-    let msg = err_text(commands::device_remove(&laptop.home, "android".into(), false).await);
+    let msg = err_text(commands::device_remove(&laptop.home, "android".into(), false, None).await);
     assert!(
         msg.contains("still stores 1 file") && msg.contains("--lost"),
         "{msg}"
@@ -145,7 +145,7 @@ async fn remove_lost_device_while_online() {
     let b = upload(&laptop, "android", None, "b.jpg", 200).await;
     let keep = upload(&laptop, "laptop", None, "keep.jpg", 300).await;
 
-    commands::device_remove(&laptop.home, "android".into(), true)
+    commands::device_remove(&laptop.home, "android".into(), true, None)
         .await
         .unwrap();
 
@@ -200,7 +200,7 @@ async fn lost_device_that_comes_back_is_refused() {
     let a = upload(&laptop, "android", None, "a.jpg", 100).await;
     android.stop().await.unwrap();
 
-    commands::device_remove(&laptop.home, "android".into(), true)
+    commands::device_remove(&laptop.home, "android".into(), true, None)
         .await
         .unwrap();
     assert_eq!(file_named(&laptop.client(), "a.jpg").await.state, FileState::Lost);
@@ -242,7 +242,7 @@ async fn pending_uploads_to_a_lost_device_disappear() {
         .await
         .unwrap();
     assert_eq!(files(&api).await.len(), 1);
-    commands::device_remove(&laptop.home, "android".into(), true)
+    commands::device_remove(&laptop.home, "android".into(), true, None)
         .await
         .unwrap();
     assert!(
@@ -293,7 +293,7 @@ async fn registering_retires_the_sign_in_session() {
         .unwrap();
 
     // Removing this device from itself forgets the registration locally too.
-    commands::device_remove(&home, "this".into(), false)
+    commands::device_remove(&home, "this".into(), false, None)
         .await
         .unwrap();
     assert!(home.load().unwrap().device.is_none());

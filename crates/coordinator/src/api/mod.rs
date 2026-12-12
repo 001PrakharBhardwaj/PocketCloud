@@ -8,6 +8,7 @@ mod accounts;
 mod devices;
 mod files;
 mod folders;
+mod relocations;
 
 pub use files::janitor;
 
@@ -45,6 +46,17 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/files/{id}/download", post(files::create_download))
         .route("/api/files/{id}/commit", post(files::commit_file))
+        .route("/api/files/{id}/relocate", post(relocations::relocate_file))
+        .route("/api/relocations/{id}", get(relocations::get_relocation))
+        .route(
+            "/api/relocations/{id}/source",
+            post(relocations::relocation_source),
+        )
+        .route(
+            "/api/relocations/{id}/complete",
+            post(relocations::complete_relocation),
+        )
+        .route("/api/relocations/{id}/fail", post(relocations::fail_relocation))
         .route("/api/uploads", post(files::create_upload))
         .route("/api/tickets/redeem", post(files::redeem_ticket))
         .with_state(state)

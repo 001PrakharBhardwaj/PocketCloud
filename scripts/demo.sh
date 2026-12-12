@@ -18,6 +18,8 @@ export PC_PASSWORD="correct-horse-battery"
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 pass() { printf '\033[1;32m   PASS\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m   FAIL\033[0m %s\n' "$*"; exit 1; }
+# Retry a check for up to 5 seconds (for work devices do in the background).
+eventually() { for _ in $(seq 50); do if eval "$1"; then return 0; fi; sleep 0.1; done; return 1; }
 pc()   { local dev=$1; shift; "$BIN/pocketcloud" --home "$DEMO/$dev" "$@"; }
 
 declare -A PIDS
@@ -56,8 +58,8 @@ pc laptop mkdir Photos/2026
 pc laptop mkdir Documents
 head -c $((20 * 1024 * 1024)) /dev/urandom >"$DEMO/files/holiday.jpg"
 pc laptop put "$DEMO/files/holiday.jpg" --to android --into Photos/2026
-[ -f "$(ls "$DEMO"/android/blobs/* | head -1)" ] && pass "bytes are on the Android phone's disk"
-[ -z "$(ls -A "$DEMO/laptop/blobs")" ] && pass "laptop kept no copy (exactly one physical copy)"
+[ -f "$(ls "$DEMO"/android/blobs/* | head -1)" ] && pass "bytes are on the Android phone's disk" || fail "bytes are on the Android phone's disk"
+[ -z "$(ls -A "$DEMO/laptop/blobs")" ] && pass "laptop kept no copy (exactly one physical copy)" || fail "laptop kept no copy (exactly one physical copy)"
 
 step "Android uploads a document and stores it on the laptop; iPhone stores a note on itself"
 head -c 300000 /dev/urandom >"$DEMO/files/report.pdf"
@@ -73,11 +75,11 @@ step "Folders are virtual: renaming or moving changes the library, not where byt
 pc iphone mv Photos/2026/holiday.jpg Photos/2026/goa-beach.jpg
 pc iphone mv note.txt Documents
 pc iphone ls Documents
-[ "$(ls "$DEMO/android/blobs" | wc -l)" = 1 ] && pass "the photo is still on the Android phone"
+[ "$(ls "$DEMO/android/blobs" | wc -l)" = 1 ] && pass "the photo is still on the Android phone" || fail "the photo is still on the Android phone"
 
 step "The iPhone downloads the original photo straight from the Android phone"
 pc iphone get Photos/2026/goa-beach.jpg -o "$DEMO/files/holiday-from-iphone.jpg"
-cmp "$DEMO/files/holiday.jpg" "$DEMO/files/holiday-from-iphone.jpg" && pass "downloaded file is byte-for-byte identical"
+cmp "$DEMO/files/holiday.jpg" "$DEMO/files/holiday-from-iphone.jpg" && pass "downloaded file is byte-for-byte identical" || fail "downloaded file is byte-for-byte identical"
 
 step "Capacity is enforced: the iPhone only lends 5 MB"
 if out=$(pc laptop put "$DEMO/files/holiday.jpg" --to iphone 2>&1); then fail "upload should be refused"; fi
@@ -93,14 +95,14 @@ echo "   $out"; pass "file stays in the library, marked unavailable"
 step "Delete the photo while the Android phone is still offline"
 pc laptop rm Photos/2026/goa-beach.jpg
 pc laptop ls -r
-[ -n "$(ls -A "$DEMO/android/blobs")" ] && pass "bytes still on the (offline) phone, deletion is queued"
+[ -n "$(ls -A "$DEMO/android/blobs")" ] && pass "bytes still on the (offline) phone, deletion is queued" || fail "bytes still on the (offline) phone, deletion is queued"
 
 step "Switch the Android phone back on"
 start_node android
 sleep 2
-[ -z "$(ls -A "$DEMO/android/blobs")" ] && pass "phone removed the deleted photo as soon as it reconnected"
+[ -z "$(ls -A "$DEMO/android/blobs")" ] && pass "phone removed the deleted photo as soon as it reconnected" || fail "phone removed the deleted photo as soon as it reconnected"
 pc iphone get Documents/report.pdf -o "$DEMO/files/report-copy.pdf"
-cmp "$DEMO/files/report.pdf" "$DEMO/files/report-copy.pdf" && pass "other files still work"
+cmp "$DEMO/files/report.pdf" "$DEMO/files/report-copy.pdf" && pass "other files still work" || fail "other files still work"
 pc laptop devices
 
 step "Manage devices: rename one and change how much storage it lends"
@@ -108,13 +110,30 @@ pc laptop device rename iphone my-iphone
 pc laptop device quota android 5GB
 pc laptop devices
 
+step "Move the report from the laptop to the Android phone (copy, verify, then delete the old copy)"
+REPORT_ID=$(ls "$DEMO/laptop/blobs")
+pc laptop relocate Documents/report.pdf --to android
+[ -f "$DEMO/android/blobs/$REPORT_ID" ] && pass "the report is now on the Android phone" || fail "report not on android"
+eventually '[ ! -e "$DEMO/laptop/blobs/$REPORT_ID" ]' && pass "the laptop deleted its old copy" || fail "laptop kept a copy"
+pc iphone get Documents/report.pdf -o "$DEMO/files/report-moved.pdf"
+cmp "$DEMO/files/report.pdf" "$DEMO/files/report-moved.pdf" && pass "same bytes, same place in the library" || fail "moved report differs"
+
+step "Retire the iPhone: move its files to the laptop, then remove it"
+pc laptop device remove my-iphone --move-files-to laptop
+eventually '! kill -0 "${PIDS[iphone]}" 2>/dev/null' && pass "the iPhone's node stopped by itself once it was removed" || fail "iphone node still running"
+wait "${PIDS[iphone]}" 2>/dev/null || true; unset "PIDS[iphone]"
+pc laptop devices
+pc laptop ls -r
+pc android get Documents/note.txt -o "$DEMO/files/note-copy.txt"
+cmp "$DEMO/files/note.txt" "$DEMO/files/note-copy.txt" && pass "the iPhone's note lives on, now on the laptop" || fail "note lost"
+
 step "Devices refuse requests without a valid ticket from the coordinator"
 FILE_ID=$(ls "$DEMO/laptop/blobs" | head -1)
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7101/blobs/$FILE_ID")
-[ "$code" = 401 ] && pass "no ticket: refused ($code)"
+[ "$code" = 401 ] && pass "no ticket: refused ($code)" || fail "no ticket: refused ($code)"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-pocketcloud-ticket: forged' "http://127.0.0.1:7101/blobs/$FILE_ID")
-[ "$code" = 403 ] && pass "forged ticket: refused ($code)"
+[ "$code" = 403 ] && pass "forged ticket: refused ($code)" || fail "forged ticket: refused ($code)"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-pocketcloud-ticket: forged' "http://127.0.0.1:7101/blobs/..%2F..%2Fconfig.json")
-[ "$code" = 400 ] && pass "path tricks: refused ($code)"
+[ "$code" = 400 ] && pass "path tricks: refused ($code)" || fail "path tricks: refused ($code)"
 
 printf '\n\033[1;32mAll checks passed.\033[0m Logs and data are in %s\n' "$DEMO"

@@ -5,6 +5,7 @@
 //! network or across networks through a private mesh like Tailscale. Phase 2
 //! replaces it with direct encrypted QUIC (iroh) with NAT traversal.
 
+use crate::api::failure_status;
 use crate::api::Coordinator;
 use crate::config::{Config, DeviceConfig, Home};
 use anyhow::Context;
@@ -16,6 +17,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use futures::StreamExt;
 use pocketcloud_proto::*;
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -28,6 +30,14 @@ use tokio_util::io::ReaderStream;
 
 struct NodeState {
     coordinator: Coordinator,
+    http: reqwest::Client,
+    /// Held while the set of stored files changes (a file arriving, being
+    /// confirmed, or deleted), so those steps never interleave.
+    storage: tokio::sync::Mutex<()>,
+    /// Fetch jobs (by op id) currently running, so a job is never started twice.
+    fetching: std::sync::Mutex<HashSet<i64>>,
+    /// Limits how many files are pulled from other devices at once.
+    fetch_slots: tokio::sync::Semaphore,
     /// Set when the coordinator says this device is no longer part of the cloud.
     removed: AtomicBool,
     removed_signal: Notify,
@@ -91,6 +101,10 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
     let coordinator = Coordinator::new(&config.server, Some(device.token.clone()));
     let state = Arc::new(NodeState {
         coordinator,
+        http: crate::api::http_client(),
+        storage: tokio::sync::Mutex::new(()),
+        fetching: std::sync::Mutex::new(HashSet::new()),
+        fetch_slots: tokio::sync::Semaphore::new(MAX_PARALLEL_FETCHES),
         removed: AtomicBool::new(false),
         removed_signal: Notify::new(),
         blobs: home.blobs(),
@@ -225,7 +239,7 @@ async fn heartbeat_loop(state: Arc<NodeState>, device: DeviceConfig, interval: D
     }
 }
 
-async fn heartbeat_once(state: &NodeState, device: &DeviceConfig) -> anyhow::Result<()> {
+async fn heartbeat_once(state: &Arc<NodeState>, device: &DeviceConfig) -> anyhow::Result<()> {
     let disk_free_bytes = fs2::available_space(&state.blobs).unwrap_or(0);
     let resp: HeartbeatResponse = state
         .coordinator
@@ -237,16 +251,16 @@ async fn heartbeat_once(state: &NodeState, device: &DeviceConfig) -> anyhow::Res
             },
         )
         .await?;
-    if resp.ops.is_empty() {
-        return Ok(());
-    }
     let mut done = Vec::new();
     for op in resp.ops {
         match op.kind {
             OpKind::Delete => {
                 // An unparseable id cannot exist on disk, so there is nothing to delete.
                 let deleted = match checked_id(&op.file_id) {
-                    Ok(id) => delete_local(state, &id).await,
+                    Ok(id) => {
+                        let _guard = state.storage.lock().await;
+                        delete_local(state, &id).await
+                    }
                     Err(_) => true,
                 };
                 // Only report success; a failed delete is retried on the next heartbeat.
@@ -254,14 +268,22 @@ async fn heartbeat_once(state: &NodeState, device: &DeviceConfig) -> anyhow::Res
                     done.push(op.id);
                 }
             }
+            OpKind::Fetch => start_fetch(state, op),
+            // Work from a newer version: leave it queued.
+            OpKind::Unknown => {}
         }
     }
     if !done.is_empty() {
-        let _: OkResponse = state
-            .coordinator
-            .post("/api/ops/ack", &AckOpsRequest { op_ids: done })
-            .await?;
+        ack(state, done).await?;
     }
+    Ok(())
+}
+
+async fn ack(state: &NodeState, op_ids: Vec<i64>) -> anyhow::Result<()> {
+    let _: OkResponse = state
+        .coordinator
+        .post("/api/ops/ack", &AckOpsRequest { op_ids })
+        .await?;
     Ok(())
 }
 
@@ -279,6 +301,147 @@ async fn delete_local(state: &NodeState, id: &str) -> bool {
         }
     }
     ok
+}
+
+/// The coordinator definitely refused (as opposed to "we couldn't reach it").
+fn refused(e: &anyhow::Error) -> bool {
+    matches!(failure_status(e), Some(s) if (400..500).contains(&s))
+}
+
+/// Files pulled from other devices at the same time.
+const MAX_PARALLEL_FETCHES: usize = 3;
+
+/// How a fetch for a move ended.
+enum FetchOutcome {
+    /// The file is here and the move is complete.
+    Moved,
+    /// The coordinator says the move is over (cancelled, failed or already done).
+    NotActive,
+    /// The move can't succeed; report why.
+    Failed(String),
+    /// Something was unreachable; try again on a later heartbeat.
+    RetryLater(String),
+}
+
+/// Start a fetch job in the background, unless it is already running.
+fn start_fetch(state: &Arc<NodeState>, op: PendingOp) {
+    if !state.fetching.lock().unwrap().insert(op.id) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _slot = state.fetch_slots.acquire().await;
+        let outcome = match &op.relocation_id {
+            Some(rid) => fetch_for_move(&state, rid, &op.file_id).await,
+            None => FetchOutcome::NotActive,
+        };
+        let finished = match outcome {
+            FetchOutcome::Moved => {
+                tracing::info!(file_id = %op.file_id, "file moved to this device");
+                true
+            }
+            FetchOutcome::NotActive => true,
+            FetchOutcome::Failed(why) => {
+                tracing::warn!(file_id = %op.file_id, "move failed: {why}");
+                let rid = op.relocation_id.clone().unwrap_or_default();
+                let report: anyhow::Result<OkResponse> = state
+                    .coordinator
+                    .post(
+                        &format!("/api/relocations/{rid}/fail"),
+                        &RelocationFailure { error: why },
+                    )
+                    .await;
+                report.is_ok()
+            }
+            FetchOutcome::RetryLater(why) => {
+                tracing::warn!(file_id = %op.file_id, "move paused, will retry: {why}");
+                false
+            }
+        };
+        if finished {
+            if let Err(e) = ack(&state, vec![op.id]).await {
+                tracing::warn!("could not acknowledge finished move, will retry: {e:#}");
+            }
+        }
+        state.fetching.lock().unwrap().remove(&op.id);
+    });
+}
+
+/// Pull a file from the device that holds it, verify it, then ask the coordinator
+/// to make this device its home. The old copy is only deleted after that succeeds.
+async fn fetch_for_move(state: &NodeState, relocation_id: &str, file_id: &str) -> FetchOutcome {
+    let Ok(id) = checked_id(file_id) else {
+        return FetchOutcome::Failed("invalid file id".into());
+    };
+    let source: RelocationSource = match state
+        .coordinator
+        .post_empty(&format!("/api/relocations/{relocation_id}/source"))
+        .await
+    {
+        Ok(s) => s,
+        Err(e) if refused(&e) => return FetchOutcome::NotActive,
+        Err(e) => return FetchOutcome::RetryLater(format!("{e:#}")),
+    };
+    if source.file_id != id {
+        return FetchOutcome::Failed("the coordinator named a different file".into());
+    }
+    if fs2::available_space(&state.blobs).unwrap_or(0) < source.size {
+        return FetchOutcome::Failed("not enough disk space on the receiving device".into());
+    }
+
+    let resp = match state
+        .http
+        .get(format!("{}/blobs/{id}", source.endpoint))
+        .header(TICKET_HEADER, &source.ticket)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return FetchOutcome::Failed(format!("couldn't reach the device holding the file: {e}")),
+    };
+    let resp = match crate::api::check(resp).await {
+        Ok(r) => r,
+        Err(e) => return FetchOutcome::Failed(format!("the device holding the file refused: {e:#}")),
+    };
+
+    let tmp = state.incoming.join(&id);
+    let mut file = match create_new(&tmp).await {
+        Ok(f) => f,
+        Err(e) => return FetchOutcome::RetryLater(e.1),
+    };
+    if let Err(e) = write_verified(&mut file, resp.bytes_stream(), source.size, &source.blake3).await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return FetchOutcome::Failed(e.1);
+    }
+    drop(file);
+
+    let _guard = state.storage.lock().await;
+    let dest = state.blobs.join(&id);
+    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return FetchOutcome::Failed(format!("couldn't store the file: {e}"));
+    }
+    let complete: anyhow::Result<OkResponse> = state
+        .coordinator
+        .post(
+            &format!("/api/relocations/{relocation_id}/complete"),
+            &CommitRequest {
+                blake3: source.blake3.clone(),
+            },
+        )
+        .await;
+    match complete {
+        Ok(_) => FetchOutcome::Moved,
+        Err(e) if refused(&e) => {
+            // The move was called off; this copy is not the file's home.
+            let _ = tokio::fs::remove_file(&dest).await;
+            FetchOutcome::NotActive
+        }
+        // Unknown whether it went through: keep the copy. A retry finds out (the
+        // move is either still pending, or done and this is now the file's home).
+        Err(e) => FetchOutcome::RetryLater(format!("{e:#}")),
+    }
 }
 
 /// Ask the coordinator whether the presented ticket allows this transfer.
@@ -301,7 +464,16 @@ async fn authorize(
             },
         )
         .await
-        .map_err(|e| NodeError(StatusCode::FORBIDDEN, format!("{e:#}")))?;
+        .map_err(|e| {
+            if refused(&e) {
+                NodeError(StatusCode::FORBIDDEN, format!("{e:#}"))
+            } else {
+                NodeError(
+                    StatusCode::BAD_GATEWAY,
+                    format!("this device can't reach the coordinator: {e:#}"),
+                )
+            }
+        })?;
     if info.file_id != file_id || info.kind != kind {
         return Err(NodeError(
             StatusCode::FORBIDDEN,
@@ -309,6 +481,23 @@ async fn authorize(
         ));
     }
     Ok(info)
+}
+
+/// Create a file that must not exist yet (so two transfers of one file can't collide).
+async fn create_new(path: &std::path::Path) -> NodeResult<tokio::fs::File> {
+    match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(NodeError(
+            StatusCode::CONFLICT,
+            "this file is already being received".into(),
+        )),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Accept a file from another device: stream it to disk, verify size and hash,
@@ -331,14 +520,20 @@ async fn receive_file(
     }
 
     let tmp = state.incoming.join(&id);
-    let result = write_verified(&tmp, body, &info).await;
-    if let Err(e) = result {
+    let mut file = create_new(&tmp).await?;
+    if let Err(e) = write_verified(&mut file, body.into_data_stream(), info.size, &info.blake3).await {
+        drop(file);
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e);
     }
+    drop(file);
 
+    let _guard = state.storage.lock().await;
     let dest = state.blobs.join(&id);
-    tokio::fs::rename(&tmp, &dest).await?;
+    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
     let commit: anyhow::Result<OkResponse> = state
         .coordinator
         .post(
@@ -348,43 +543,64 @@ async fn receive_file(
             },
         )
         .await;
-    if let Err(e) = commit {
-        let _ = tokio::fs::remove_file(&dest).await;
-        return Err(NodeError(
+    match commit {
+        Ok(_) => {
+            tracing::info!(file_id = %id, size = info.size, "stored file");
+            Ok(Json(OkResponse { ok: true }))
+        }
+        Err(e) if refused(&e) => {
+            // The coordinator won't take it (e.g. it was deleted meanwhile): drop the bytes.
+            let _ = tokio::fs::remove_file(&dest).await;
+            Err(NodeError(
+                StatusCode::CONFLICT,
+                format!("upload not accepted: {e:#}"),
+            ))
+        }
+        // Unknown whether the coordinator recorded it, so the bytes stay. If it
+        // didn't, the unfinished upload expires and the device is told to delete them.
+        Err(e) => Err(NodeError(
             StatusCode::BAD_GATEWAY,
-            format!("could not confirm upload: {e:#}"),
-        ));
+            format!("the file was stored but couldn't be confirmed: {e:#}"),
+        )),
     }
-    tracing::info!(file_id = %id, size = info.size, "stored file");
-    Ok(Json(OkResponse { ok: true }))
 }
 
-async fn write_verified(tmp: &std::path::Path, body: Body, info: &RedeemTicketResponse) -> NodeResult<()> {
-    let mut file = tokio::fs::File::create(tmp).await?;
+/// Stream data into `file`, checking it is exactly `size` bytes with the given BLAKE3 hash.
+async fn write_verified<S, B, E>(
+    file: &mut tokio::fs::File,
+    mut stream: S,
+    size: u64,
+    blake3: &str,
+) -> NodeResult<()>
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
     let mut hasher = blake3::Hasher::new();
     let mut received: u64 = 0;
-    let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk =
-            chunk.map_err(|e| NodeError(StatusCode::BAD_REQUEST, format!("upload interrupted: {e}")))?;
+            chunk.map_err(|e| NodeError(StatusCode::BAD_REQUEST, format!("transfer interrupted: {e}")))?;
+        let chunk = chunk.as_ref();
         received += chunk.len() as u64;
-        if received > info.size {
+        if received > size {
             return Err(NodeError(
                 StatusCode::BAD_REQUEST,
                 "more data than announced".into(),
             ));
         }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await?;
+        hasher.update(chunk);
+        file.write_all(chunk).await?;
     }
     file.sync_all().await?;
-    if received != info.size {
+    if received != size {
         return Err(NodeError(
             StatusCode::BAD_REQUEST,
-            format!("upload incomplete: got {received} of {} bytes", info.size),
+            format!("transfer incomplete: got {received} of {size} bytes"),
         ));
     }
-    if hasher.finalize().to_hex().as_str() != info.blake3 {
+    if hasher.finalize().to_hex().as_str() != blake3 {
         return Err(NodeError(
             StatusCode::BAD_REQUEST,
             "content does not match its hash".into(),

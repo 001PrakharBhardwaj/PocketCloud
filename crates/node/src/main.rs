@@ -107,6 +107,18 @@ enum Cmd {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Move a file, or every file in a folder, to another device.
+    /// Its place in the library stays the same. Both devices must be online.
+    Relocate {
+        /// File or folder to move.
+        path: String,
+        /// Device to move it to: its name, or "this" for this device.
+        #[arg(long)]
+        to: String,
+        /// Start the move and return without waiting for it to finish.
+        #[arg(long)]
+        no_wait: bool,
+    },
     /// Delete a file from the cloud (works even if its device is offline).
     Rm {
         /// File (or, with -r, folder) to delete.
@@ -132,8 +144,11 @@ enum DeviceCmd {
         name: String,
         /// The device is lost, stolen or broken: remove it even though it holds
         /// files, and mark those files lost.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "move_files_to")]
         lost: bool,
+        /// Move the device's files to this device first, then remove it.
+        #[arg(long, value_name = "DEVICE")]
+        move_files_to: Option<String>,
     },
 }
 
@@ -177,13 +192,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Device { cmd } => match cmd {
             DeviceCmd::Rename { name, new_name } => commands::device_rename(&home, name, new_name).await,
             DeviceCmd::Quota { name, size } => commands::device_quota(&home, name, size).await,
-            DeviceCmd::Remove { name, lost } => commands::device_remove(&home, name, lost).await,
+            DeviceCmd::Remove {
+                name,
+                lost,
+                move_files_to,
+            } => commands::device_remove(&home, name, lost, move_files_to).await,
         },
         Cmd::Ls { path, recursive } => commands::list(&home, path, recursive).await,
         Cmd::Mkdir { path } => commands::mkdir(&home, path).await,
         Cmd::Mv { from, to } => commands::mv(&home, from, to).await,
         Cmd::Put { path, to, into, name } => commands::put(&home, path, to, into, name).await,
         Cmd::Get { file, out } => commands::get(&home, file, out).await,
+        Cmd::Relocate { path, to, no_wait } => commands::relocate(&home, path, to, !no_wait).await,
         Cmd::Rm { path, recursive } => commands::remove(&home, path, recursive).await,
     }
 }
