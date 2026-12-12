@@ -9,7 +9,7 @@ mod error;
 
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -70,18 +70,39 @@ pub async fn open_db(path: &str) -> anyhow::Result<SqlitePool> {
         .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true)
         .busy_timeout(Duration::from_secs(10));
-    let pool = SqlitePoolOptions::new()
+
+    // Migrations run on their own connection with foreign-key enforcement off,
+    // as SQLite requires for rebuilding a table that others reference. Integrity
+    // is then verified for the whole database before anything else touches it.
+    {
+        let mut conn = options
+            .clone()
+            .foreign_keys(false)
+            .connect()
+            .await
+            .with_context(|| format!("opening database {path}"))?;
+        MIGRATOR
+            .run(&mut conn)
+            .await
+            .context("upgrading the database schema")?;
+        let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+            .fetch_all(&mut conn)
+            .await?;
+        if !broken.is_empty() {
+            anyhow::bail!(
+                "database integrity check failed after upgrade: {} broken references",
+                broken.len()
+            );
+        }
+        conn.close().await?;
+    }
+
+    SqlitePoolOptions::new()
         .max_connections(8)
-        .connect_with(options)
+        .connect_with(options.foreign_keys(true))
         .await
-        .with_context(|| format!("opening database {path}"))?;
-    MIGRATOR
-        .run(&pool)
-        .await
-        .context("upgrading the database schema")?;
-    Ok(pool)
+        .with_context(|| format!("opening database {path}"))
 }
 
 /// Serve the API until `shutdown` completes.

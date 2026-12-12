@@ -19,13 +19,18 @@ use pocketcloud_proto::*;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
 use tokio_util::io::ReaderStream;
 
 struct NodeState {
     coordinator: Coordinator,
+    /// Set when the coordinator says this device is no longer part of the cloud.
+    removed: AtomicBool,
+    removed_signal: Notify,
     blobs: PathBuf,
     incoming: PathBuf,
 }
@@ -86,6 +91,8 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
     let coordinator = Coordinator::new(&config.server, Some(device.token.clone()));
     let state = Arc::new(NodeState {
         coordinator,
+        removed: AtomicBool::new(false),
+        removed_signal: Notify::new(),
         blobs: home.blobs(),
         incoming: home.incoming(),
     });
@@ -109,7 +116,14 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
             .await
             .with_context(|| format!("cannot listen on {}", device.listen))?,
     };
-    let shutdown = options.shutdown.unwrap_or_else(|| Box::pin(shutdown_signal()));
+    let requested = options.shutdown.unwrap_or_else(|| Box::pin(shutdown_signal()));
+    let watcher = state.clone();
+    let shutdown = async move {
+        tokio::select! {
+            _ = requested => {}
+            _ = watcher.removed_signal.notified() => {}
+        }
+    };
 
     println!("PocketCloud node '{}' is running", device.name);
     println!("  storing files in  {}", state.blobs.display());
@@ -126,6 +140,9 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
         .await?;
 
     drop(heartbeat);
+    if state.removed.load(Ordering::SeqCst) {
+        return Err(left_cloud(&home));
+    }
     // Tell the coordinator right away instead of waiting for the timeout.
     let _: Result<OkResponse, _> = state.coordinator.post_empty("/api/devices/offline").await;
     println!(
@@ -133,6 +150,28 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
         device.name
     );
     Ok(())
+}
+
+/// This device was removed from the cloud: forget the registration and set its
+/// stored files aside (never delete them: it may have been removed by mistake).
+fn left_cloud(home: &Home) -> anyhow::Error {
+    let mut msg = String::from("this device was removed from your cloud, so it stopped serving files.");
+    if let Ok(mut config) = home.load() {
+        config.device = None;
+        if let Err(e) = home.save(&config) {
+            msg.push_str(&format!(" (Could not update settings: {e:#}.)"));
+        }
+    }
+    match home.quarantine_blobs() {
+        Ok(Some(dir)) => msg.push_str(&format!(
+            " The files it was storing were moved to {} (nothing was deleted).",
+            dir.display()
+        )),
+        Ok(None) => {}
+        Err(e) => msg.push_str(&format!(" Its stored files could not be moved aside: {e:#}.")),
+    }
+    msg.push_str(" To rejoin, run `pocketcloud login` and then `pocketcloud register`.");
+    anyhow::anyhow!(msg)
 }
 
 /// Stops a background task when the owner goes away, however it ends.
@@ -168,6 +207,12 @@ async fn heartbeat_loop(state: Arc<NodeState>, device: DeviceConfig, interval: D
                     tracing::info!("connected to coordinator");
                 }
                 connected = Some(true);
+            }
+            Err(e) if crate::api::failure_status(&e) == Some(401) => {
+                tracing::warn!("the coordinator no longer recognises this device: {e:#}");
+                state.removed.store(true, Ordering::SeqCst);
+                state.removed_signal.notify_one();
+                return;
             }
             Err(e) => {
                 if connected != Some(false) {

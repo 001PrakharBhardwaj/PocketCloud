@@ -1,12 +1,14 @@
-//! Device registry, presence and the queue of work for offline devices.
+//! Device registry, presence, device management and the queue of work for offline devices.
 
 use super::{is_unique_violation, ok};
 use crate::auth::{self, DeviceCtx, UserCtx};
 use crate::error::{AppError, AppResult};
 use crate::AppState;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use pocketcloud_proto::*;
+use serde::Deserialize;
+use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 #[derive(sqlx::FromRow)]
@@ -31,7 +33,7 @@ impl DeviceRow {
         let disk_free = self.disk_free_bytes.max(0) as u64;
         // Respect both the user's quota and what the disk really has left.
         let free = quota
-            .saturating_sub(used + reserved)
+            .saturating_sub(used.saturating_add(reserved))
             .min(disk_free.saturating_sub(reserved));
         DeviceInfo {
             id: self.id,
@@ -48,16 +50,18 @@ impl DeviceRow {
     }
 }
 
+/// Active (not removed) devices, with the space their files use and reserve.
 const DEVICE_SELECT: &str = "
     SELECT d.id, d.name, d.platform, d.endpoint, d.quota_bytes, d.disk_free_bytes, d.last_seen, d.signed_off,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
                 AND f.state IN ('available', 'deleting')), 0) AS used_bytes,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
                 AND f.state = 'pending'), 0) AS reserved_bytes
-    FROM devices d";
+    FROM devices d
+    WHERE d.removed_at IS NULL";
 
 pub(crate) async fn device_for_user(st: &AppState, user_id: &str, device_id: &str) -> AppResult<DeviceInfo> {
-    let sql = format!("{DEVICE_SELECT} WHERE d.user_id = ? AND d.id = ?");
+    let sql = format!("{DEVICE_SELECT} AND d.user_id = ? AND d.id = ?");
     let row: Option<DeviceRow> = sqlx::query_as(&sql)
         .bind(user_id)
         .bind(device_id)
@@ -71,7 +75,7 @@ pub(crate) async fn list_devices(
     State(st): State<AppState>,
     user: UserCtx,
 ) -> AppResult<Json<Vec<DeviceInfo>>> {
-    let sql = format!("{DEVICE_SELECT} WHERE d.user_id = ? ORDER BY d.created_at");
+    let sql = format!("{DEVICE_SELECT} AND d.user_id = ? ORDER BY d.created_at");
     let rows: Vec<DeviceRow> = sqlx::query_as(&sql)
         .bind(&user.user_id)
         .fetch_all(&st.pool)
@@ -80,47 +84,168 @@ pub(crate) async fn list_devices(
     Ok(Json(rows.into_iter().map(|r| r.into_info(&st, now)).collect()))
 }
 
+fn name_taken(name: &str) -> AppError {
+    AppError::conflict(format!("you already have a device named '{name}'"))
+}
+
 pub(crate) async fn register_device(
     State(st): State<AppState>,
     user: UserCtx,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> AppResult<Json<RegisterDeviceResponse>> {
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(AppError::bad_request("device name must be 1-64 characters"));
-    }
+    validate_device_name(&req.name).map_err(AppError::bad_request)?;
     if !(req.endpoint.starts_with("http://") || req.endpoint.starts_with("https://")) {
         return Err(AppError::bad_request("endpoint must be an http(s) URL"));
     }
+    if req.quota_bytes > i64::MAX as u64 {
+        return Err(AppError::bad_request("quota too large"));
+    }
     let device_id = Uuid::new_v4().to_string();
     let token = auth::new_token();
+    let mut tx = crate::write_tx(&st.pool).await?;
     let res = sqlx::query(
         "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, quota_bytes, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&device_id)
     .bind(&user.user_id)
-    .bind(name)
+    .bind(&req.name)
     .bind(req.platform.trim())
     .bind(auth::hash_token(&token))
     .bind(&req.endpoint)
-    .bind(req.quota_bytes.min(i64::MAX as u64) as i64)
+    .bind(req.quota_bytes as i64)
     .bind(now_secs())
-    .execute(&st.pool)
+    .execute(&mut *tx)
     .await;
     match res {
-        Err(e) if is_unique_violation(&e) => Err(AppError::conflict(format!(
-            "you already have a device named '{name}'"
-        ))),
-        Err(e) => Err(e.into()),
-        Ok(_) => {
-            tracing::info!(device = name, "device registered");
-            Ok(Json(RegisterDeviceResponse {
-                device_id,
-                device_token: token,
-            }))
-        }
+        Err(e) if is_unique_violation(&e) => return Err(name_taken(&req.name)),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
     }
+    // From now on the device signs in with its own token, which `device remove`
+    // can revoke. The session used to register it is no longer needed.
+    if let Some(session) = &user.session_hash {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(session)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(device = %req.name, "device registered");
+    Ok(Json(RegisterDeviceResponse {
+        device_id,
+        device_token: token,
+    }))
+}
+
+/// Rename a device or change how much storage it lends to the cloud.
+pub(crate) async fn update_device(
+    State(st): State<AppState>,
+    user: UserCtx,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateDeviceRequest>,
+) -> AppResult<Json<DeviceInfo>> {
+    let device = device_for_user(&st, &user.user_id, &id).await?;
+    let name = req.name.unwrap_or(device.name);
+    validate_device_name(&name).map_err(AppError::bad_request)?;
+    let quota = req.quota_bytes.unwrap_or(device.quota_bytes);
+    if quota > i64::MAX as u64 {
+        return Err(AppError::bad_request("quota too large"));
+    }
+    let res = sqlx::query("UPDATE devices SET name = ?, quota_bytes = ? WHERE id = ? AND removed_at IS NULL")
+        .bind(&name)
+        .bind(quota as i64)
+        .bind(&device.id)
+        .execute(&st.pool)
+        .await;
+    match res {
+        Err(e) if is_unique_violation(&e) => return Err(name_taken(&name)),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    Ok(Json(device_for_user(&st, &user.user_id, &device.id).await?))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RemoveDeviceQuery {
+    /// The device is gone for good (lost, stolen, broken): remove it even though
+    /// it holds files, and mark those files lost.
+    #[serde(default)]
+    lost: bool,
+}
+
+/// Take a device out of the cloud and revoke its access.
+pub(crate) async fn remove_device(
+    State(st): State<AppState>,
+    user: UserCtx,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveDeviceQuery>,
+) -> AppResult<Json<RemoveDeviceResponse>> {
+    let mut tx = crate::write_tx(&st.pool).await?;
+    let device: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM devices WHERE user_id = ? AND id = ? AND removed_at IS NULL")
+            .bind(&user.user_id)
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((name,)) = device else {
+        return Err(AppError::not_found("device not found"));
+    };
+
+    let (count, bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files
+         WHERE host_device_id = ? AND state IN ('available', 'pending')",
+    )
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if count > 0 && !q.lost {
+        return Err(AppError::conflict(format!(
+            "'{name}' still stores {count} file(s) ({}). Move them to another device first \
+             (`pocketcloud device remove {name} --move-files-to <device>`), or if '{name}' is gone \
+             for good, remove it with --lost",
+            human_bytes(bytes.max(0) as u64)
+        )));
+    }
+
+    let lost = forget_device_files(&mut tx, &id).await?;
+    // Revoke: the stored hash can never match a real token again.
+    sqlx::query(
+        "UPDATE devices SET removed_at = ?, signed_off = 1, token_hash = 'revoked:' || id WHERE id = ?",
+    )
+    .bind(now_secs())
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(device = %name, lost, "device removed");
+    Ok(Json(RemoveDeviceResponse { lost_files: lost }))
+}
+
+/// Detach a departing device from every file and job. Returns how many files became lost.
+async fn forget_device_files(conn: &mut SqliteConnection, device_id: &str) -> AppResult<u64> {
+    // Its finished files can't be reached any more: keep them listed, marked lost.
+    let lost =
+        sqlx::query("UPDATE files SET state = 'lost' WHERE host_device_id = ? AND state = 'available'")
+            .bind(device_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+    // Unfinished uploads and files already being deleted simply disappear.
+    sqlx::query("DELETE FROM tickets WHERE device_id = ? OR file_id IN (SELECT id FROM files WHERE host_device_id = ? AND state IN ('pending', 'deleting'))")
+        .bind(device_id)
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM files WHERE host_device_id = ? AND state IN ('pending', 'deleting')")
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM pending_ops WHERE device_id = ?")
+        .bind(device_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(lost)
 }
 
 pub(crate) async fn heartbeat(
@@ -180,9 +305,10 @@ pub(crate) async fn ack_ops(
                 .await?;
         let Some((kind, file_id)) = op else { continue };
         if kind == "delete" {
-            // The bytes are gone from the device; now forget the file entirely.
-            sqlx::query("DELETE FROM files WHERE id = ? AND state = 'deleting'")
+            // The bytes are gone from this device; if the file was deleted, forget it entirely.
+            sqlx::query("DELETE FROM files WHERE id = ? AND host_device_id = ? AND state = 'deleting'")
                 .bind(&file_id)
+                .bind(&device.device_id)
                 .execute(&mut *tx)
                 .await?;
         }

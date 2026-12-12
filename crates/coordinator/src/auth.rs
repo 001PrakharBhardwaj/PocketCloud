@@ -13,6 +13,8 @@ use sqlx::SqlitePool;
 /// The caller acts for a user: a user session token, or any of the user's device tokens.
 pub struct UserCtx {
     pub user_id: String,
+    /// Hash of the sign-in session used, or `None` when a device token was used.
+    pub session_hash: Option<String>,
 }
 
 /// The caller is a specific registered device.
@@ -74,18 +76,23 @@ impl FromRequestParts<AppState> for UserCtx {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let hash = hash_token(&bearer(parts)?);
-        let user: Option<(String,)> = sqlx::query_as(
-            "SELECT user_id FROM sessions WHERE token_hash = ?
+        let user: Option<(String, i64)> = sqlx::query_as(
+            "SELECT user_id, 1 FROM sessions WHERE token_hash = ?
              UNION ALL
-             SELECT user_id FROM devices WHERE token_hash = ?
+             SELECT user_id, 0 FROM devices WHERE token_hash = ? AND removed_at IS NULL
              LIMIT 1",
         )
         .bind(&hash)
         .bind(&hash)
         .fetch_optional(&state.pool)
         .await?;
-        user.map(|(user_id,)| UserCtx { user_id })
-            .ok_or_else(|| AppError::unauthorized("invalid token"))
+        user.map(|(user_id, is_session)| UserCtx {
+            user_id,
+            session_hash: (is_session == 1).then_some(hash),
+        })
+        .ok_or_else(|| {
+            AppError::unauthorized("you're not signed in (or this device was removed from your cloud)")
+        })
     }
 }
 
@@ -95,12 +102,14 @@ impl FromRequestParts<AppState> for DeviceCtx {
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let hash = hash_token(&bearer(parts)?);
         let device: Option<(String, String)> =
-            sqlx::query_as("SELECT id, user_id FROM devices WHERE token_hash = ?")
+            sqlx::query_as("SELECT id, user_id FROM devices WHERE token_hash = ? AND removed_at IS NULL")
                 .bind(&hash)
                 .fetch_optional(&state.pool)
                 .await?;
         device
             .map(|(device_id, user_id)| DeviceCtx { device_id, user_id })
-            .ok_or_else(|| AppError::unauthorized("invalid device token"))
+            .ok_or_else(|| {
+                AppError::unauthorized("this device is not part of the cloud (it may have been removed)")
+            })
     }
 }

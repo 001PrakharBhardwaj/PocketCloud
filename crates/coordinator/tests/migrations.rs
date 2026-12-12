@@ -51,6 +51,36 @@ async fn phase0_database_upgrades_with_data_intact() {
         .unwrap();
     assert_eq!(device.get::<String, _>("name"), "android");
     assert_eq!(device.get::<i64, _>("quota_bytes"), 100);
+
+    // Device names are unique among active devices only.
+    let add = |id: &'static str| {
+        sqlx::query(
+            "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, quota_bytes, created_at)
+             VALUES (?, 'u1', 'android', 'android', ?, 'http://x', 1, 1)",
+        )
+        .bind(id)
+        .bind(format!("hash-{id}"))
+    };
+    assert!(
+        add("d2").execute(&pool).await.is_err(),
+        "two active devices can't share a name"
+    );
+    sqlx::query("UPDATE devices SET removed_at = 5 WHERE id = 'd1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    add("d2")
+        .execute(&pool)
+        .await
+        .expect("a removed device's name can be reused");
+
+    // Foreign keys are enforced again after the upgrade.
+    let orphan = sqlx::query(
+        "INSERT INTO files VALUES ('f9', 'u1', 'x', 1, 'h', 'no-such-device', 'available', 1, '')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(orphan.is_err(), "foreign keys must be enforced");
     pool.close().await;
 
     // Opening again is a no-op.

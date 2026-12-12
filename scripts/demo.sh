@@ -103,6 +103,11 @@ pc iphone get Documents/report.pdf -o "$DEMO/files/report-copy.pdf"
 cmp "$DEMO/files/report.pdf" "$DEMO/files/report-copy.pdf" && pass "other files still work"
 pc laptop devices
 
+step "Manage devices: rename one and change how much storage it lends"
+pc laptop device rename iphone my-iphone
+pc laptop device quota android 5GB
+pc laptop devices
+
 step "Devices refuse requests without a valid ticket from the coordinator"
 FILE_ID=$(ls "$DEMO/laptop/blobs" | head -1)
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7101/blobs/$FILE_ID")

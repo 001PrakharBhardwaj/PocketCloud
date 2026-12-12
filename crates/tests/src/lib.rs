@@ -210,6 +210,54 @@ impl Device {
         let _ = task.await;
     }
 
+    /// Run the node when it is expected to stop by itself (e.g. it was removed).
+    pub async fn run_expecting_exit(&self) -> anyhow::Result<()> {
+        let config = self.home.load().expect("config");
+        let options = NodeOptions {
+            heartbeat_interval: HEARTBEAT,
+            ..NodeOptions::default()
+        };
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket
+            .bind(([127, 0, 0, 1], self.port).into())
+            .expect("bind device port");
+        let options = NodeOptions {
+            listener: Some(socket.listen(64).unwrap()),
+            ..options
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            node::run(self.home.clone(), config, options),
+        )
+        .await
+        .expect("node did not exit")
+    }
+
+    /// Sign in again and re-register this home folder as a device (after it was removed).
+    pub async fn rejoin(&self, name: &str) {
+        commands::auth(
+            &self.home,
+            self.cloud_url.clone(),
+            EMAIL.into(),
+            Some(PASSWORD.into()),
+            false,
+        )
+        .await
+        .expect("login");
+        let listen = format!("127.0.0.1:{}", self.port);
+        commands::register(
+            &self.home,
+            name.into(),
+            "test".into(),
+            "1GB".into(),
+            listen.clone(),
+            Some(format!("http://{listen}")),
+        )
+        .await
+        .expect("register");
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.as_ref().is_some_and(|(_, t)| !t.is_finished())
     }

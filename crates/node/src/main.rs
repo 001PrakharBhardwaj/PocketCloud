@@ -64,6 +64,11 @@ enum Cmd {
     Serve,
     /// Show your devices, whether they are online, and their free space.
     Devices,
+    /// Manage a device: rename it, change its storage, or remove it from your cloud.
+    Device {
+        #[command(subcommand)]
+        cmd: DeviceCmd,
+    },
     /// List a folder of your cloud (the top level by default), wherever its files are stored.
     Ls {
         /// Folder or file to show.
@@ -112,6 +117,26 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// Give a device a new name.
+    Rename {
+        /// Current name ("this" for this device).
+        name: String,
+        new_name: String,
+    },
+    /// Change how much storage a device lends to the cloud (e.g. 100GB).
+    Quota { name: String, size: String },
+    /// Remove a device from your cloud and revoke its access.
+    Remove {
+        name: String,
+        /// The device is lost, stolen or broken: remove it even though it holds
+        /// files, and mark those files lost.
+        #[arg(long)]
+        lost: bool,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -149,6 +174,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => commands::register(&home, name, platform, quota, listen, advertise).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
         Cmd::Devices => commands::devices(&home).await,
+        Cmd::Device { cmd } => match cmd {
+            DeviceCmd::Rename { name, new_name } => commands::device_rename(&home, name, new_name).await,
+            DeviceCmd::Quota { name, size } => commands::device_quota(&home, name, size).await,
+            DeviceCmd::Remove { name, lost } => commands::device_remove(&home, name, lost).await,
+        },
         Cmd::Ls { path, recursive } => commands::list(&home, path, recursive).await,
         Cmd::Mkdir { path } => commands::mkdir(&home, path).await,
         Cmd::Mv { from, to } => commands::mv(&home, from, to).await,

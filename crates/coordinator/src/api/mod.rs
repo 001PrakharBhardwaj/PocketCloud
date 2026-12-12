@@ -25,6 +25,10 @@ pub fn router(state: AppState) -> Router {
             "/api/devices",
             get(devices::list_devices).post(devices::register_device),
         )
+        .route(
+            "/api/devices/{id}",
+            axum::routing::patch(devices::update_device).delete(devices::remove_device),
+        )
         .route("/api/devices/heartbeat", post(devices::heartbeat))
         .route("/api/devices/offline", post(devices::go_offline))
         .route("/api/ops/ack", post(devices::ack_ops))

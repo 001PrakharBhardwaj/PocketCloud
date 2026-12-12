@@ -299,10 +299,10 @@ pub(crate) async fn delete_folder(
     let folder = folder_for_user(&mut tx, &user.user_id, &id).await?;
     let ids = subtree(&mut tx, &user.user_id, &folder.id).await?;
 
-    let mut files: Vec<(String, String)> = Vec::new();
+    let mut files: Vec<(String,)> = Vec::new();
     for folder_id in &ids {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, host_device_id FROM files WHERE user_id = ? AND folder_id = ? AND state != 'deleting'",
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM files WHERE user_id = ? AND folder_id = ? AND state != 'deleting'",
         )
         .bind(&user.user_id)
         .bind(folder_id)
@@ -319,8 +319,8 @@ pub(crate) async fn delete_folder(
             plural(subfolders, "folder")
         )));
     }
-    for (file_id, host) in &files {
-        remove_file(&mut tx, file_id, host).await?;
+    for (file_id,) in &files {
+        remove_file(&mut tx, file_id).await?;
     }
     for folder_id in &ids {
         sqlx::query("DELETE FROM folders WHERE user_id = ? AND id = ?")

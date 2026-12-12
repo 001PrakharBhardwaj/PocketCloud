@@ -1,6 +1,6 @@
 //! Small typed client for the coordinator API.
 
-use anyhow::{bail, Context};
+use anyhow::Context;
 use pocketcloud_proto::ApiError;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
@@ -64,6 +64,28 @@ pub fn http_client() -> reqwest::Client {
         .expect("http client")
 }
 
+/// A request the server (or another device) answered with an error.
+#[derive(Debug)]
+pub struct ApiFailure {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for ApiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiFailure {}
+
+/// The HTTP status of a failed request, if the failure came from an answer.
+pub fn failure_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<ApiFailure>())
+        .map(|f| f.status)
+}
+
 /// Turn an error response into a readable message.
 pub async fn check(resp: Response) -> anyhow::Result<Response> {
     if resp.status().is_success() {
@@ -71,11 +93,16 @@ pub async fn check(resp: Response) -> anyhow::Result<Response> {
     }
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
-    match serde_json::from_str::<ApiError>(&text) {
-        Ok(e) => bail!("{}", e.error),
-        Err(_) if text.is_empty() => bail!("request failed: {status}"),
-        Err(_) => bail!("request failed: {status}: {text}"),
+    let message = match serde_json::from_str::<ApiError>(&text) {
+        Ok(e) => e.error,
+        Err(_) if text.is_empty() => format!("request failed: {status}"),
+        Err(_) => format!("request failed: {status}: {text}"),
+    };
+    Err(ApiFailure {
+        status: status.as_u16(),
+        message,
     }
+    .into())
 }
 
 async fn decode<R: DeserializeOwned>(resp: Response) -> anyhow::Result<R> {

@@ -49,6 +49,38 @@ pub struct RegisterDeviceResponse {
     pub device_token: String,
 }
 
+/// Changes to a device's settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateDeviceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveDeviceResponse {
+    /// Files that were on the device and are now marked lost (only when removed as lost).
+    pub lost_files: u64,
+}
+
+/// Longest allowed device name, in bytes.
+pub const MAX_DEVICE_NAME_BYTES: usize = 64;
+
+/// Check a device name. "this" and "self" are reserved: they mean "the device I'm using".
+pub fn validate_device_name(name: &str) -> Result<(), String> {
+    validate_name(name)?;
+    if name.len() > MAX_DEVICE_NAME_BYTES {
+        return Err(format!(
+            "device names can be at most {MAX_DEVICE_NAME_BYTES} bytes long"
+        ));
+    }
+    if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
+        return Err(format!("'{name}' is reserved; it means \"the device I'm using\""));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
     pub endpoint: String,
@@ -108,6 +140,8 @@ pub enum FileState {
     Available,
     /// Deleted by the user; waiting for the device to remove the bytes.
     Deleting,
+    /// Its device was removed from the cloud as lost, so the data is gone.
+    Lost,
 }
 
 impl FileState {
@@ -116,6 +150,7 @@ impl FileState {
             FileState::Pending => "pending",
             FileState::Available => "available",
             FileState::Deleting => "deleting",
+            FileState::Lost => "lost",
         }
     }
 
@@ -124,6 +159,7 @@ impl FileState {
             "pending" => Some(FileState::Pending),
             "available" => Some(FileState::Available),
             "deleting" => Some(FileState::Deleting),
+            "lost" => Some(FileState::Lost),
             _ => None,
         }
     }

@@ -57,6 +57,29 @@ impl Home {
         self.root.join("incoming")
     }
 
+    /// Set stored files aside after this device left the cloud. Nothing is deleted:
+    /// if the device was written off by mistake, its data is still on disk.
+    /// Returns the folder they were moved to, if there were any.
+    pub fn quarantine_blobs(&self) -> anyhow::Result<Option<PathBuf>> {
+        let blobs = self.blobs();
+        let has_files = std::fs::read_dir(&blobs)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false);
+        if !has_files {
+            return Ok(None);
+        }
+        let stamp = pocketcloud_proto::now_secs();
+        let mut dest = self.root.join(format!("removed-{stamp}"));
+        let mut n = 1;
+        while dest.exists() {
+            dest = self.root.join(format!("removed-{stamp}-{n}"));
+            n += 1;
+        }
+        std::fs::rename(&blobs, &dest).with_context(|| format!("moving {} aside", blobs.display()))?;
+        std::fs::create_dir_all(&blobs)?;
+        Ok(Some(dest))
+    }
+
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         for dir in [self.root.clone(), self.blobs(), self.incoming()] {
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;

@@ -84,8 +84,8 @@ pub async fn register(
     if let Some(d) = &config.device {
         bail!("this device is already registered as '{}'", d.name);
     }
-    let quota_bytes =
-        parse_size(&quota).with_context(|| format!("can't read size '{quota}' (try 50GB or 500MB)"))?;
+    validate_device_name(&name).map_err(anyhow::Error::msg)?;
+    let quota_bytes = parse_quota(&quota)?;
     let addr: std::net::SocketAddr = listen
         .parse()
         .with_context(|| format!("invalid listen address '{listen}'"))?;
@@ -119,7 +119,16 @@ pub async fn register(
         listen,
         endpoint: endpoint.clone(),
     });
+    // The device now signs in with its own token; the coordinator retired the session.
+    config.user_token = None;
     home.save(&config)?;
+    // Files left from an earlier registration don't belong to this one: set them aside.
+    if let Some(dir) = home.quarantine_blobs()? {
+        println!(
+            "Files left from an earlier registration were moved to {}.",
+            dir.display()
+        );
+    }
     home.ensure_dirs()?;
     println!(
         "'{name}' joined your cloud, lending {} of storage.",
@@ -128,6 +137,37 @@ pub async fn register(
     println!("Other devices will reach it at {endpoint}.");
     println!("Start it with `pocketcloud serve`.");
     Ok(())
+}
+
+fn parse_quota(quota: &str) -> anyhow::Result<u64> {
+    parse_size(quota).with_context(|| format!("can't read size '{quota}' (try 50GB or 500MB)"))
+}
+
+/// A device by name (any letter case), or "this"/"self" for the device in use.
+pub fn find_device<'a>(
+    config: &Config,
+    devices: &'a [DeviceInfo],
+    name: &str,
+) -> anyhow::Result<&'a DeviceInfo> {
+    let found = if name.eq_ignore_ascii_case("this") || name.eq_ignore_ascii_case("self") {
+        let me = config
+            .device
+            .as_ref()
+            .context("this device isn't registered in your cloud")?;
+        devices.iter().find(|d| d.id == me.id)
+    } else {
+        devices
+            .iter()
+            .find(|d| d.name == name)
+            .or_else(|| devices.iter().find(|d| d.name.eq_ignore_ascii_case(name)))
+    };
+    match found {
+        Some(d) => Ok(d),
+        None => {
+            let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+            bail!("no device named '{name}'. Your devices: {}", names.join(", "))
+        }
+    }
 }
 
 pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
@@ -261,6 +301,7 @@ pub fn status_text(f: &FileInfo) -> &'static str {
         FileState::Deleting => "deleting",
         FileState::Available if f.host_online => "available",
         FileState::Available => "unavailable (device offline)",
+        FileState::Lost => "lost (device removed)",
     }
 }
 
@@ -515,19 +556,7 @@ pub async fn put(
     let lib_path = join_path(&lib.folder_path(&folder_id), &name);
 
     let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
-    let target = if to.eq_ignore_ascii_case("this") || to.eq_ignore_ascii_case("self") {
-        let me = config
-            .device
-            .as_ref()
-            .context("this device isn't registered, so it can't store files")?;
-        devices.iter().find(|d| d.id == me.id)
-    } else {
-        devices.iter().find(|d| d.name.eq_ignore_ascii_case(&to))
-    };
-    let Some(target) = target else {
-        let names: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
-        bail!("no device named '{to}'. Your devices: {}", names.join(", "));
-    };
+    let target = find_device(&config, &devices, &to)?;
 
     let (size, hash) = hash_file(&path).await?;
     let ticket: TransferTicket = api
@@ -574,8 +603,14 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
     let api = user_client(&config)?;
     let lib = library(&api).await?;
     let file = find_file(&lib, &query)?;
-    if file.state == FileState::Pending {
-        bail!("'{}' is still uploading", file.name);
+    match file.state {
+        FileState::Pending => bail!("'{}' is still uploading", lib.file_path(file)),
+        FileState::Lost => bail!(
+            "'{}' was stored on '{}', which was removed from your cloud as lost, so it can't be downloaded",
+            lib.file_path(file),
+            file.host_device_name
+        ),
+        FileState::Available | FileState::Deleting => {}
     }
     if !file.host_online {
         bail!(
@@ -696,6 +731,88 @@ pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Resu
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Rename a device.
+pub async fn device_rename(home: &Home, name: String, new_name: String) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    validate_device_name(&new_name).map_err(anyhow::Error::msg)?;
+    let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
+    let device = find_device(&config, &devices, &name)?;
+    let req = UpdateDeviceRequest {
+        name: Some(new_name.clone()),
+        quota_bytes: None,
+    };
+    let _: DeviceInfo = api.patch(&format!("/api/devices/{}", device.id), &req).await?;
+    if let Some(mut mine) = config.device.clone().filter(|d| d.id == device.id) {
+        mine.name = new_name.clone();
+        let mut config = config.clone();
+        config.device = Some(mine);
+        home.save(&config)?;
+    }
+    println!("Renamed '{}' to '{new_name}'.", device.name);
+    Ok(())
+}
+
+/// Change how much storage a device lends to the cloud.
+pub async fn device_quota(home: &Home, name: String, quota: String) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let quota_bytes = parse_quota(&quota)?;
+    let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
+    let device = find_device(&config, &devices, &name)?;
+    let req = UpdateDeviceRequest {
+        name: None,
+        quota_bytes: Some(quota_bytes),
+    };
+    let updated: DeviceInfo = api.patch(&format!("/api/devices/{}", device.id), &req).await?;
+    println!(
+        "'{}' now lends {} to the cloud ({} used, {} free).",
+        updated.name,
+        human_bytes(updated.quota_bytes),
+        human_bytes(updated.used_bytes),
+        human_bytes(updated.free_bytes)
+    );
+    if updated.used_bytes > updated.quota_bytes {
+        println!("It already stores more than that. Nothing is deleted, but it won't accept new files until it has room.");
+    }
+    Ok(())
+}
+
+/// Take a device out of the cloud and revoke its access.
+pub async fn device_remove(home: &Home, name: String, lost: bool) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
+    let device = find_device(&config, &devices, &name)?;
+    let query = if lost { "?lost=true" } else { "" };
+    let resp: RemoveDeviceResponse = api.delete(&format!("/api/devices/{}{query}", device.id)).await?;
+    println!(
+        "Removed '{}' from your cloud. It can no longer connect.",
+        device.name
+    );
+    if resp.lost_files > 0 {
+        println!(
+            "{} it stored {} now marked lost. Delete them with `pocketcloud rm`, or keep them listed as a record.",
+            if resp.lost_files == 1 { "The file" } else { "The files" },
+            plural(resp.lost_files as usize, "file")
+        );
+    }
+    // Removing the device we're running on: forget the registration here too.
+    if config.device.as_ref().is_some_and(|d| d.id == device.id) {
+        let mut config = config.clone();
+        config.device = None;
+        home.save(&config)?;
+        if let Some(dir) = home.quarantine_blobs()? {
+            println!(
+                "Files this device was storing were moved to {} (nothing was deleted).",
+                dir.display()
+            );
+        }
+        println!("To use your cloud from here again, run `pocketcloud login`.");
     }
     Ok(())
 }

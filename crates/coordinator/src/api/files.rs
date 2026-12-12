@@ -223,8 +223,16 @@ pub(crate) async fn create_download(
     Path(file_id): Path<String>,
 ) -> AppResult<Json<TransferTicket>> {
     let file = file_for_user(&st, &user.user_id, &file_id).await?;
-    if file.state != FileState::Available {
-        return Err(AppError::conflict("this file has not finished uploading"));
+    match file.state {
+        FileState::Available => {}
+        FileState::Pending => return Err(AppError::conflict(format!("'{}' is still uploading", file.name))),
+        FileState::Lost => {
+            return Err(AppError::conflict(format!(
+            "'{}' was stored on '{}', which was removed from your cloud as lost, so it can't be downloaded",
+            file.name, file.host_device_name
+        )))
+        }
+        FileState::Deleting => return Err(AppError::not_found("file not found")),
     }
     if !file.host_online {
         return Err(AppError::conflict(format!(
@@ -288,29 +296,42 @@ pub(crate) async fn update_file(
 }
 
 /// Take a file out of the library. The device holding it is told to delete the
-/// bytes; if it is offline, it does so when it reconnects.
-pub(crate) async fn remove_file(
-    conn: &mut SqliteConnection,
-    file_id: &str,
-    host_device_id: &str,
-) -> AppResult<()> {
-    let updated = sqlx::query("UPDATE files SET state = 'deleting' WHERE id = ? AND state != 'deleting'")
-        .bind(file_id)
-        .execute(&mut *conn)
-        .await?;
-    if updated.rows_affected() == 0 {
-        return Ok(());
-    }
+/// bytes; if it is offline, it does so when it reconnects. A lost file has no
+/// device left to tell, so it is simply forgotten.
+pub(crate) async fn remove_file(conn: &mut SqliteConnection, file_id: &str) -> AppResult<()> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT state, host_device_id FROM files WHERE id = ?")
+            .bind(file_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((state, host)) = row else { return Ok(()) };
     sqlx::query("DELETE FROM tickets WHERE file_id = ?")
         .bind(file_id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("INSERT INTO pending_ops (device_id, kind, file_id, created_at) VALUES (?, 'delete', ?, ?)")
-        .bind(host_device_id)
-        .bind(file_id)
-        .bind(now_secs())
-        .execute(&mut *conn)
-        .await?;
+    match state.as_str() {
+        "deleting" => {}
+        "lost" => {
+            sqlx::query("DELETE FROM files WHERE id = ?")
+                .bind(file_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        _ => {
+            sqlx::query("UPDATE files SET state = 'deleting' WHERE id = ?")
+                .bind(file_id)
+                .execute(&mut *conn)
+                .await?;
+            sqlx::query(
+                "INSERT INTO pending_ops (device_id, kind, file_id, created_at) VALUES (?, 'delete', ?, ?)",
+            )
+            .bind(&host)
+            .bind(file_id)
+            .bind(now_secs())
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -321,7 +342,7 @@ pub(crate) async fn delete_file(
 ) -> AppResult<Json<OkResponse>> {
     let file = file_for_user(&st, &user.user_id, &file_id).await?;
     let mut tx = crate::write_tx(&st.pool).await?;
-    remove_file(&mut tx, &file.id, &file.host_device_id).await?;
+    remove_file(&mut tx, &file.id).await?;
     tx.commit().await?;
     Ok(ok())
 }
@@ -375,12 +396,12 @@ async fn janitor_pass(pool: &SqlitePool, now: i64, abandon_after: i64) -> AppRes
         .bind(now)
         .execute(pool)
         .await?;
-    let stale: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, host_device_id FROM files WHERE state = 'pending' AND created_at < ?")
+    let stale: Vec<(String,)> =
+        sqlx::query_as("SELECT id FROM files WHERE state = 'pending' AND created_at < ?")
             .bind(now - abandon_after)
             .fetch_all(pool)
             .await?;
-    for (file_id, device_id) in stale {
+    for (file_id,) in stale {
         let mut tx = crate::write_tx(pool).await?;
         // Re-check inside the transaction: the upload may have just completed.
         let still_pending: Option<(String,)> =
@@ -390,7 +411,7 @@ async fn janitor_pass(pool: &SqlitePool, now: i64, abandon_after: i64) -> AppRes
                 .await?;
         if still_pending.is_some() {
             // The device removes any partial bytes when it processes the delete.
-            remove_file(&mut tx, &file_id, &device_id).await?;
+            remove_file(&mut tx, &file_id).await?;
             tracing::info!(file_id, "abandoned upload cleaned up");
         }
         tx.commit().await?;
