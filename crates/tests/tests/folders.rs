@@ -271,6 +271,9 @@ async fn folder_deleted_during_upload_leaves_nothing_behind() {
         .find(|d| d.name == "android")
         .unwrap();
     let data = b"hello".to_vec();
+    let ep = pocketcloud::transport::client_endpoint(&local_network())
+        .await
+        .unwrap();
     let ticket: TransferTicket = api
         .post(
             "/api/uploads",
@@ -280,6 +283,7 @@ async fn folder_deleted_during_upload_leaves_nothing_behind() {
                 blake3: blake3::hash(&data).to_hex().to_string(),
                 target_device_id: device.id,
                 folder_id: inbox,
+                client_node_id: ep.id().to_string(),
             },
         )
         .await
@@ -289,17 +293,13 @@ async fn folder_deleted_during_upload_leaves_nothing_behind() {
     commands::remove(&laptop.home, "Inbox".into(), true)
         .await
         .unwrap();
-    let resp = pocketcloud::api::http_client()
-        .put(format!("{}/blobs/{}", ticket.endpoint, ticket.file_id))
-        .header(TICKET_HEADER, &ticket.ticket)
-        .body(data)
-        .send()
-        .await
-        .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("late.txt");
+    std::fs::write(&path, &data).unwrap();
+    let sent = pocketcloud::transport::upload(&ep, &ticket, &path, data.len() as u64).await;
     assert!(
-        !resp.status().is_success(),
-        "the device must refuse: {}",
-        resp.status()
+        matches!(sent, Err(pocketcloud::transport::TransferError::Refused { .. })),
+        "the device must refuse: {sent:?}"
     );
     tokio::time::sleep(HEARTBEAT * 4).await;
     assert!(android.stored_ids().is_empty(), "no orphaned bytes");

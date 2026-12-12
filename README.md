@@ -90,10 +90,16 @@ devices going offline mid-move, corrupt or missing files, races, and password gu
 
 ## Use it on your real devices
 
-Devices currently reach each other over HTTP. This works on the same Wi-Fi, or anywhere
-if your devices share a private network such as [Tailscale](https://tailscale.com)
-(encrypted, free for personal use). On Android, run the node inside
+Devices send files to each other directly, encrypted, over [iroh](https://iroh.computer)
+(QUIC with NAT traversal). When two devices can't reach each other directly, for example
+a phone on mobile data and a laptop at home, iroh's free public relays carry the
+still-encrypted traffic. Each device has its own permanent identity, and devices only
+accept connections that prove it. On Android, run the node inside
 [Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
+
+For now the connection to the coordinator is plain HTTP, so keep the coordinator on your
+home network or reach it over a private network such as [Tailscale](https://tailscale.com)
+(free for personal use). It moves onto encrypted connections later in Phase 2.
 
 ```bash
 cargo build --release
@@ -116,7 +122,7 @@ pocketcloud login  --server http://<coordinator-ip>:8080 --email you@example.com
 ```
 
 ```bash
-pocketcloud register --name android --quota 100GB --advertise http://<this-device-ip>:7070
+pocketcloud register --name android --quota 100GB
 ```
 
 ```bash
@@ -163,6 +169,11 @@ pocketcloud passwd                        # signs out your other sign-ins; devic
 pocketcloud logout
 ```
 
+Networking needs no setup. To change it, use `pocketcloud network`:
+`--relay none` keeps traffic on your own network, `--relay <url>` uses your own
+[relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), and `--bind 0.0.0.0:7070`
+fixes the port (for firewall rules).
+
 Each device keeps its settings and stored files in `~/.pocketcloud` (override with `--home`).
 
 ## Security model
@@ -170,9 +181,11 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 - Passwords are hashed with Argon2. Session, device and ticket tokens are random 256-bit values, and only their hashes are stored.
 - Sign-ins expire after 30 days without use and can be listed and ended from any device. Changing the password ends every other sign-in. Devices have their own keys, which stop working the moment a device is removed.
 - Failed sign-ins are limited per account (5 per 15 minutes) and per network address (30), and new accounts per address (5). Unknown emails take as long to reject as wrong passwords.
-- A device serves or accepts a file only with a ticket the coordinator issued **for that device and that file**. Tickets expire (10 minutes for downloads, 1 hour for uploads).
+- Device-to-device transfers are end-to-end encrypted (QUIC/TLS 1.3 via iroh). Relays only pass encrypted traffic along.
+- Every device has a permanent network identity (a key pair whose secret stays on the device). The coordinator accepts only the identity a device joined with, and tells devices whom they are talking to.
+- A device serves or accepts a file only with a ticket the coordinator issued **for that device, that file and the device presenting it**: a stolen ticket is useless from anywhere else. Tickets expire (10 minutes for downloads, 1 hour for uploads).
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
-- **Not yet:** encryption in transit without Tailscale, and encryption at rest. Use PocketCloud on a trusted network or over Tailscale until Phase 2. If the coordinator sits behind a reverse proxy, the per-address limits see the proxy's address.
+- **Not yet:** encryption between devices and the coordinator (coming in Phase 2: keep the coordinator on a trusted network or Tailscale until then), and encryption at rest (Phase 4). If the coordinator sits behind a reverse proxy, the per-address limits see the proxy's address.
 
 ## Roadmap
 
@@ -180,7 +193,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | next |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted device-to-device transfers and device identities done |
 | 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |

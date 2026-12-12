@@ -12,6 +12,9 @@ pub struct Config {
     pub user_token: Option<String>,
     /// Set once this device has joined the cloud.
     pub device: Option<DeviceConfig>,
+    /// How this device connects to the others.
+    #[serde(default)]
+    pub network: NetworkSettings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,10 +22,25 @@ pub struct DeviceConfig {
     pub id: String,
     pub token: String,
     pub name: String,
-    /// Local address the storage node listens on.
-    pub listen: String,
-    /// Address other devices use to reach this one.
-    pub endpoint: String,
+    /// The device's secret network key (hex). Its public half is the device's
+    /// identity: other devices only accept connections that prove it. Created at
+    /// registration (or on first start for devices registered before Phase 2).
+    #[serde(default)]
+    pub node_key: Option<String>,
+}
+
+/// Networking options. The defaults suit almost everyone.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSettings {
+    /// Relay servers that help devices on different networks find each other and
+    /// carry their (end-to-end encrypted) traffic when no direct path exists:
+    /// unset or "default" for the free public relays, "none" for direct
+    /// connections only (same network), or the URL of your own relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// Local address to use, e.g. "0.0.0.0:7070" for a fixed port. Unset: any port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
 }
 
 /// Paths inside the home folder. Each device (or test instance) has its own.

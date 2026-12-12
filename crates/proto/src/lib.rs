@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 /// A device that has not sent a heartbeat for this long is shown as offline.
 pub const OFFLINE_AFTER_SECS: i64 = 15;
-/// Header used to present a transfer ticket to a storage node.
-pub const TICKET_HEADER: &str = "x-pocketcloud-ticket";
+/// Most bytes accepted for a device's network address description.
+pub const MAX_NODE_ADDR_BYTES: usize = 4096;
 
 // ---------- accounts ----------
 
@@ -77,8 +77,8 @@ pub struct RegisterDeviceRequest {
     pub platform: String,
     /// How much of this device's storage the user lends to the cloud.
     pub quota_bytes: u64,
-    /// Where other devices can reach this device's storage node.
-    pub endpoint: String,
+    /// The device's permanent network identity (its public key, 64 hex characters).
+    pub node_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +121,11 @@ pub fn validate_device_name(name: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
-    pub endpoint: String,
+    /// Must match the identity the device registered with.
+    pub node_id: String,
+    /// How to reach the device right now (relay and direct addresses), as the
+    /// device's networking layer describes it. Opaque to the coordinator.
+    pub node_addr: String,
     /// Free space actually left on the device's disk.
     pub disk_free_bytes: u64,
 }
@@ -166,7 +170,8 @@ pub struct DeviceInfo {
     pub platform: String,
     pub online: bool,
     pub last_seen: i64,
-    pub endpoint: String,
+    /// The device's network identity, once it has one.
+    pub node_id: Option<String>,
     pub quota_bytes: u64,
     /// Bytes of cloud files stored on this device.
     pub used_bytes: u64,
@@ -310,7 +315,8 @@ pub struct RelocationInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelocationSource {
     pub file_id: String,
-    pub endpoint: String,
+    pub node_id: String,
+    pub node_addr: String,
     pub ticket: String,
     pub size: u64,
     pub blake3: String,
@@ -330,6 +336,14 @@ pub struct CreateUploadRequest {
     /// Folder to put the file in; [`ROOT_FOLDER`] (the default) for the top level.
     #[serde(default)]
     pub folder_id: String,
+    /// Network identity of the device that will send the bytes; the ticket works for it only.
+    pub client_node_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateDownloadRequest {
+    /// Network identity of the device that will fetch the bytes; the ticket works for it only.
+    pub client_node_id: String,
 }
 
 /// Permission to move one file to or from one storage device.
@@ -337,8 +351,10 @@ pub struct CreateUploadRequest {
 pub struct TransferTicket {
     pub file_id: String,
     pub ticket: String,
-    pub endpoint: String,
     pub device_name: String,
+    /// The storage device's network identity and current address.
+    pub node_id: String,
+    pub node_addr: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +376,8 @@ impl TicketKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RedeemTicketRequest {
     pub ticket: String,
+    /// The verified network identity of the device presenting the ticket.
+    pub peer_node_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

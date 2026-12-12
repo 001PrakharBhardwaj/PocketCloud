@@ -9,7 +9,7 @@
 //!
 //! Anything that goes wrong before step 3 leaves the file where it was.
 
-use super::devices::device_for_user;
+use super::devices::{device_address, device_for_user};
 use super::files::{file_for_user, issue_ticket};
 use super::ok;
 use crate::auth::{DeviceCtx, UserCtx};
@@ -286,17 +286,33 @@ pub(crate) async fn relocation_source(
     if !source.online {
         return fail("the source device went offline").await;
     }
+    let mut conn = st.pool.acquire().await?;
+    let (node_id, node_addr) = match device_address(&mut conn, &source.id, &source.name).await {
+        Ok(a) => a,
+        Err(_) => return fail("the source device can't be reached").await,
+    };
+    // The ticket works only for the target device's own network identity.
+    let target_node: Option<(Option<String>,)> = sqlx::query_as("SELECT node_id FROM devices WHERE id = ?")
+        .bind(&device.device_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    drop(conn);
+    let Some((Some(target_node),)) = target_node else {
+        return Err(AppError::conflict("this device has no network identity yet"));
+    };
     let ticket = issue_ticket(
         &st.pool,
         &mv.file_id,
         &source.id,
+        &target_node,
         TicketKind::Download,
         SOURCE_TICKET_SECS,
     )
     .await?;
     Ok(Json(RelocationSource {
         file_id: mv.file_id,
-        endpoint: source.endpoint,
+        node_id,
+        node_addr,
         ticket,
         size: size.max(0) as u64,
         blake3,

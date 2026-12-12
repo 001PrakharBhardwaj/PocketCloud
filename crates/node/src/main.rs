@@ -68,16 +68,19 @@ enum Cmd {
         /// How much of this device's storage to lend to the cloud (e.g. 50GB). Use 0 for browse-only.
         #[arg(long, default_value = "10GB")]
         quota: String,
-        /// Local address for the storage node.
-        #[arg(long, default_value = "0.0.0.0:7070")]
-        listen: String,
-        /// URL other devices use to reach this one [default: http://<LAN IP>:<port>].
-        /// With Tailscale, use the device's Tailscale IP.
-        #[arg(long)]
-        advertise: Option<String>,
     },
     /// Run this device's storage node so it can store and serve files.
     Serve,
+    /// Show or change how this device connects to your other devices.
+    Network {
+        /// Relay that connects devices on different networks: "default" (free
+        /// public relays), "none" (same network only), or your own relay's URL.
+        #[arg(long)]
+        relay: Option<String>,
+        /// Local address to use, e.g. 0.0.0.0:7070 for a fixed port, or "any".
+        #[arg(long)]
+        bind: Option<String>,
+    },
     /// Show your devices, whether they are online, and their free space.
     Devices,
     /// Check the health of your cloud: devices, files, and anything that needs attention.
@@ -217,10 +220,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             name,
             platform,
             quota,
-            listen,
-            advertise,
-        } => commands::register(&home, name, platform, quota, listen, advertise).await,
+        } => commands::register(&home, name, platform, quota).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
+        Cmd::Network { relay, bind } => commands::network(&home, relay, bind),
         Cmd::Devices => commands::devices(&home).await,
         Cmd::Status => commands::status(&home).await,
         Cmd::Device { cmd } => match cmd {

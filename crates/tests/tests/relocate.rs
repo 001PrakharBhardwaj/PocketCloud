@@ -12,23 +12,6 @@ fn device<'a>(list: &'a [DeviceInfo], name: &str) -> &'a DeviceInfo {
         .unwrap_or_else(|| panic!("no device {name}"))
 }
 
-/// Act as a device by hand (no storage node running): send one heartbeat
-/// and return the work the coordinator handed out.
-async fn beat(dev: &Device) -> Vec<PendingOp> {
-    let resp: HeartbeatResponse = dev
-        .client()
-        .post(
-            "/api/devices/heartbeat",
-            &HeartbeatRequest {
-                endpoint: format!("http://127.0.0.1:{}", dev.port),
-                disk_free_bytes: 1 << 40,
-            },
-        )
-        .await
-        .expect("heartbeat");
-    resp.ops
-}
-
 /// The fetch job a hand-driven device was given for `file_id`.
 async fn fetch_op(dev: &Device, file_id: &str) -> PendingOp {
     beat(dev)
@@ -36,18 +19,6 @@ async fn fetch_op(dev: &Device, file_id: &str) -> PendingOp {
         .into_iter()
         .find(|op| op.kind == OpKind::Fetch && op.file_id == file_id)
         .expect("fetch op")
-}
-
-/// Download the source copy the way a target device does.
-async fn pull(source: &RelocationSource) -> Vec<u8> {
-    let resp = pocketcloud::api::http_client()
-        .get(format!("{}/blobs/{}", source.endpoint, source.file_id))
-        .header(TICKET_HEADER, &source.ticket)
-        .send()
-        .await
-        .expect("fetch from source");
-    assert!(resp.status().is_success(), "{}", resp.status());
-    resp.bytes().await.unwrap().to_vec()
 }
 
 async fn relocation(api: &Coordinator, id: &str) -> RelocationInfo {
@@ -265,7 +236,7 @@ async fn completing_twice_is_harmless_and_late_steps_are_refused() {
         (source.size, source.blake3.as_str()),
         (3000, file.blake3.as_str())
     );
-    let bytes = pull(&source).await;
+    let bytes = pull(&slow, &source).await;
     assert_eq!(blake3::hash(&bytes).to_hex().as_str(), file.blake3);
 
     // A wrong hash is refused, and the move is called off.
@@ -294,7 +265,7 @@ async fn completing_twice_is_harmless_and_late_steps_are_refused() {
         .post_empty(&format!("/api/relocations/{}/source", r.id))
         .await
         .unwrap();
-    pull(&source).await;
+    pull(&slow, &source).await;
     let r_id = r.id.clone();
     let complete = |hash: String| {
         let api = slow.client();
@@ -317,13 +288,14 @@ async fn completing_twice_is_harmless_and_late_steps_are_refused() {
     })
     .await;
     // The source ticket died with the move.
-    let resp = pocketcloud::api::http_client()
-        .get(format!("{}/blobs/{}", source.endpoint, source.file_id))
-        .header(TICKET_HEADER, &source.ticket)
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.status().is_client_error(), "{}", resp.status());
+    let gone = try_pull(&slow, &source).await.unwrap_err();
+    assert!(
+        matches!(
+            gone,
+            pocketcloud::transport::TransferError::Refused { status: 403, .. }
+        ),
+        "{gone:?}"
+    );
     // A finished move can't be failed or restarted.
     let _: OkResponse = slow
         .client()
@@ -376,7 +348,7 @@ async fn deleting_a_file_mid_move_cancels_the_move() {
         .post_empty(&format!("/api/relocations/{}/source", r.id))
         .await
         .unwrap();
-    pull(&source).await;
+    pull(&slow, &source).await;
     commands::remove(&laptop.home, "b.jpg".into(), false)
         .await
         .unwrap();
@@ -446,7 +418,7 @@ async fn no_move_back_until_the_old_copy_is_cleaned_up() {
         .post_empty(&format!("/api/relocations/{}/source", r.id))
         .await
         .unwrap();
-    pull(&source).await;
+    pull(&slow, &source).await;
     // Android vanishes before it hears that its copy is no longer needed.
     android.kill().await;
     let _: OkResponse = slow

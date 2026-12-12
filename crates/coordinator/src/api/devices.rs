@@ -16,7 +16,7 @@ struct DeviceRow {
     id: String,
     name: String,
     platform: String,
-    endpoint: String,
+    node_id: Option<String>,
     quota_bytes: i64,
     disk_free_bytes: i64,
     last_seen: i64,
@@ -41,7 +41,7 @@ impl DeviceRow {
             platform: self.platform,
             online: st.online(self.last_seen, self.signed_off, now),
             last_seen: self.last_seen,
-            endpoint: self.endpoint,
+            node_id: self.node_id,
             quota_bytes: quota,
             used_bytes: used,
             reserved_bytes: reserved,
@@ -52,7 +52,7 @@ impl DeviceRow {
 
 /// Active (not removed) devices, with the space their files use and reserve.
 const DEVICE_SELECT: &str = "
-    SELECT d.id, d.name, d.platform, d.endpoint, d.quota_bytes, d.disk_free_bytes, d.last_seen, d.signed_off,
+    SELECT d.id, d.name, d.platform, d.node_id, d.quota_bytes, d.disk_free_bytes, d.last_seen, d.signed_off,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
                 AND f.state IN ('available', 'missing', 'deleting')), 0) AS used_bytes,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
@@ -86,6 +86,35 @@ pub(crate) async fn list_devices(
     Ok(Json(rows.into_iter().map(|r| r.into_info(&st, now)).collect()))
 }
 
+/// How to reach a device over the network: its identity and its latest address.
+/// Fails if the device has never reported one.
+pub(crate) async fn device_address(
+    conn: &mut SqliteConnection,
+    device_id: &str,
+    device_name: &str,
+) -> AppResult<(String, String)> {
+    let row: Option<(Option<String>, String)> =
+        sqlx::query_as("SELECT node_id, node_addr FROM devices WHERE id = ?")
+            .bind(device_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match row {
+        Some((Some(id), addr)) if !addr.is_empty() => Ok((id, addr)),
+        _ => Err(AppError::conflict(format!(
+            "'{device_name}' hasn't connected since it was updated; start PocketCloud on it again"
+        ))),
+    }
+}
+
+/// A device's network identity, as sent by the device: 64 lowercase hex characters.
+pub(crate) fn check_node_id(node_id: &str) -> AppResult<()> {
+    if is_valid_hash(node_id) {
+        Ok(())
+    } else {
+        Err(AppError::bad_request("invalid device network identity"))
+    }
+}
+
 fn name_taken(name: &str) -> AppError {
     AppError::conflict(format!("you already have a device named '{name}'"))
 }
@@ -96,9 +125,7 @@ pub(crate) async fn register_device(
     Json(req): Json<RegisterDeviceRequest>,
 ) -> AppResult<Json<RegisterDeviceResponse>> {
     validate_device_name(&req.name).map_err(AppError::bad_request)?;
-    if !(req.endpoint.starts_with("http://") || req.endpoint.starts_with("https://")) {
-        return Err(AppError::bad_request("endpoint must be an http(s) URL"));
-    }
+    check_node_id(&req.node_id)?;
     if req.quota_bytes > i64::MAX as u64 {
         return Err(AppError::bad_request("quota too large"));
     }
@@ -106,21 +133,27 @@ pub(crate) async fn register_device(
     let token = auth::new_token();
     let mut tx = crate::write_tx(&st.pool).await?;
     let res = sqlx::query(
-        "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, quota_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, node_id, quota_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)",
     )
     .bind(&device_id)
     .bind(&user.user_id)
     .bind(&req.name)
     .bind(req.platform.trim())
     .bind(auth::hash_token(&token))
-    .bind(&req.endpoint)
+    .bind(&req.node_id)
     .bind(req.quota_bytes as i64)
     .bind(now_secs())
     .execute(&mut *tx)
     .await;
     match res {
-        Err(e) if is_unique_violation(&e) => return Err(name_taken(&req.name)),
+        Err(e) if is_unique_violation(&e) => {
+            let msg = e.to_string();
+            if msg.contains("node_id") {
+                return Err(AppError::conflict("this device is already part of a cloud"));
+            }
+            return Err(name_taken(&req.name));
+        }
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
@@ -257,15 +290,40 @@ pub(crate) async fn heartbeat(
     device: DeviceCtx,
     Json(req): Json<HeartbeatRequest>,
 ) -> AppResult<Json<HeartbeatResponse>> {
-    sqlx::query(
-        "UPDATE devices SET endpoint = ?, disk_free_bytes = ?, last_seen = ?, signed_off = 0 WHERE id = ?",
+    check_node_id(&req.node_id)?;
+    if req.node_addr.len() > MAX_NODE_ADDR_BYTES {
+        return Err(AppError::bad_request("network address description too long"));
+    }
+    // A device registered before identities existed adopts one on its first
+    // heartbeat; after that, the identity can never change.
+    let updated = sqlx::query(
+        "UPDATE devices SET node_id = COALESCE(node_id, ?), node_addr = ?, disk_free_bytes = ?,
+                last_seen = ?, signed_off = 0
+         WHERE id = ? AND (node_id IS NULL OR node_id = ?)",
     )
-    .bind(&req.endpoint)
+    .bind(&req.node_id)
+    .bind(&req.node_addr)
     .bind(req.disk_free_bytes.min(i64::MAX as u64) as i64)
     .bind(now_secs())
     .bind(&device.device_id)
+    .bind(&req.node_id)
     .execute(&st.pool)
-    .await?;
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            return Err(AppError::conflict(
+                "this device's network identity doesn't match the one it joined with. \
+                 Remove it from your cloud and register it again",
+            ))
+        }
+        Err(e) if is_unique_violation(&e) => {
+            return Err(AppError::conflict(
+                "another device already uses this network identity",
+            ))
+        }
+        Err(e) => return Err(e.into()),
+    }
     let rows: Vec<(i64, String, String, Option<String>)> = sqlx::query_as(
         "SELECT id, kind, file_id, relocation_id FROM pending_ops WHERE device_id = ? ORDER BY id",
     )

@@ -6,8 +6,9 @@
 
 use pocketcloud::api::Coordinator;
 use pocketcloud::commands;
-use pocketcloud::config::Home;
+use pocketcloud::config::{Home, NetworkSettings};
 use pocketcloud::node::{self, NodeOptions};
+use pocketcloud::transport;
 use pocketcloud_coordinator::{AppState, Settings};
 use pocketcloud_proto::*;
 use std::future::Future;
@@ -69,6 +70,15 @@ impl Cloud {
         }
     }
 
+    /// Direct access to the coordinator's database, for setting up situations
+    /// the API can't create (such as data from an older version).
+    pub async fn db(&self) -> sqlx::SqlitePool {
+        let path = self.dir.path().join("coordinator.db");
+        pocketcloud_coordinator::open_db(path.to_str().unwrap())
+            .await
+            .expect("open db")
+    }
+
     /// Create the account (on a home folder that is not a device).
     pub async fn signup(&self) {
         let home = Home::new(Some(self.dir.path().join("signup-home"))).unwrap();
@@ -97,22 +107,13 @@ impl Cloud {
         )
         .await
         .expect("login");
-        let port = free_port();
-        let listen = format!("127.0.0.1:{port}");
-        commands::register(
-            &home,
-            name.into(),
-            "test".into(),
-            quota.into(),
-            listen.clone(),
-            Some(format!("http://{listen}")),
-        )
-        .await
-        .expect("register");
+        use_local_network(&home);
+        commands::register(&home, name.into(), "test".into(), quota.into())
+            .await
+            .expect("register");
         Device {
             name: name.into(),
             home,
-            port,
             dir,
             inventory_interval: Duration::from_secs(3600),
             running: None,
@@ -158,7 +159,6 @@ impl Drop for Cloud {
 pub struct Device {
     pub name: String,
     pub home: Home,
-    pub port: u16,
     pub dir: TempDir,
     pub cloud_url: String,
     /// How often the node checks its stored files. Long by default so tests that
@@ -172,15 +172,8 @@ impl Device {
     pub async fn start(&mut self) {
         assert!(self.running.is_none(), "{} is already running", self.name);
         let config = self.home.load().expect("config");
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket
-            .bind(([127, 0, 0, 1], self.port).into())
-            .expect("bind device port");
-        let listener = socket.listen(64).unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let options = NodeOptions {
-            listener: Some(listener),
             heartbeat_interval: HEARTBEAT,
             inventory_interval: self.inventory_interval,
             shutdown: Some(Box::pin(async {
@@ -223,15 +216,6 @@ impl Device {
             heartbeat_interval: HEARTBEAT,
             ..NodeOptions::default()
         };
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_reuseaddr(true).unwrap();
-        socket
-            .bind(([127, 0, 0, 1], self.port).into())
-            .expect("bind device port");
-        let options = NodeOptions {
-            listener: Some(socket.listen(64).unwrap()),
-            ..options
-        };
         tokio::time::timeout(
             Duration::from_secs(10),
             node::run(self.home.clone(), config, options),
@@ -251,17 +235,9 @@ impl Device {
         )
         .await
         .expect("login");
-        let listen = format!("127.0.0.1:{}", self.port);
-        commands::register(
-            &self.home,
-            name.into(),
-            "test".into(),
-            "1GB".into(),
-            listen.clone(),
-            Some(format!("http://{listen}")),
-        )
-        .await
-        .expect("register");
+        commands::register(&self.home, name.into(), "test".into(), "1GB".into())
+            .await
+            .expect("register");
     }
 
     pub fn is_running(&self) -> bool {
@@ -298,6 +274,16 @@ impl Device {
     pub fn blob_path(&self, file_id: &str) -> PathBuf {
         self.home.blobs().join(file_id)
     }
+
+    /// This device's own network endpoint, for driving it by hand in tests
+    /// (as a device that isn't running its storage node).
+    pub async fn endpoint(&self) -> iroh::Endpoint {
+        let config = self.home.load().expect("config");
+        let key = transport::device_key(config.device.as_ref().expect("registered")).unwrap();
+        transport::bind(&config.network, key, vec![])
+            .await
+            .expect("endpoint")
+    }
 }
 
 impl Drop for Device {
@@ -308,12 +294,20 @@ impl Drop for Device {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Devices in tests talk directly over the loopback interface, without relays,
+/// so tests never depend on the internet.
+pub fn local_network() -> NetworkSettings {
+    NetworkSettings {
+        relay: Some("none".into()),
+        bind: Some("127.0.0.1:0".into()),
+    }
+}
+
+/// Make a home folder use [`local_network`].
+pub fn use_local_network(home: &Home) {
+    let mut config = home.load().expect("config");
+    config.network = local_network();
+    home.save(&config).unwrap();
 }
 
 /// Poll until `check` returns `Some`, failing the test after 10 seconds.
@@ -391,4 +385,52 @@ pub async fn upload(from: &Device, to: &str, into: Option<&str>, name: &str, len
         .into_iter()
         .find(|f| f.name == name && f.folder_id == folder)
         .expect("uploaded file")
+}
+
+/// Act as `dev` by hand (its storage node isn't running): send one heartbeat
+/// with its real identity and return the work the coordinator handed out.
+pub async fn beat(dev: &Device) -> Vec<PendingOp> {
+    let config = dev.home.load().expect("config");
+    let key = transport::device_key(config.device.as_ref().expect("registered")).unwrap();
+    let resp: HeartbeatResponse = dev
+        .client()
+        .post(
+            "/api/devices/heartbeat",
+            &HeartbeatRequest {
+                node_id: transport::node_id_of(&key),
+                node_addr: String::new(),
+                disk_free_bytes: 1 << 40,
+            },
+        )
+        .await
+        .expect("heartbeat");
+    resp.ops
+}
+
+/// Fetch the source copy of a move the way the target device `dev` does, using
+/// its identity (the source ticket only works for it).
+pub async fn try_pull(dev: &Device, source: &RelocationSource) -> Result<Vec<u8>, transport::TransferError> {
+    let ep = dev.endpoint().await;
+    let work = tempfile::tempdir().unwrap();
+    let part = work.path().join("part");
+    let result = transport::download(
+        &ep,
+        &source.node_id,
+        &source.node_addr,
+        &source.file_id,
+        &source.ticket,
+        &part,
+        source.size,
+        &source.blake3,
+    )
+    .await;
+    ep.close().await;
+    result.map(|_| std::fs::read(&part).unwrap())
+}
+
+/// [`try_pull`], which must succeed.
+pub async fn pull(dev: &Device, source: &RelocationSource) -> Vec<u8> {
+    try_pull(dev, source)
+        .await
+        .unwrap_or_else(|e| panic!("fetch from source: {e}"))
 }

@@ -2,6 +2,7 @@
 //! capacity limits, offline devices and ticket checks.
 
 use pocketcloud::commands;
+use pocketcloud::transport::{self, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 
@@ -206,33 +207,56 @@ async fn devices_refuse_transfers_without_valid_tickets() {
     .await
     .unwrap();
     let id = laptop.stored_ids().remove(0);
-    let base = format!("http://127.0.0.1:{}", laptop.port);
-    let http = pocketcloud::api::http_client();
 
-    let r = http.get(format!("{base}/blobs/{id}")).send().await.unwrap();
-    assert_eq!(r.status(), 401);
-    let r = http
-        .get(format!("{base}/blobs/{id}"))
-        .header(TICKET_HEADER, "forged")
-        .send()
+    // A real ticket, issued to one endpoint ("mine")...
+    let mine = transport::client_endpoint(&local_network()).await.unwrap();
+    let ticket: TransferTicket = laptop
+        .client()
+        .post(
+            &format!("/api/files/{id}/download"),
+            &CreateDownloadRequest {
+                client_node_id: mine.id().to_string(),
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(r.status(), 403);
-    let r = http
-        .get(format!("{base}/blobs/..%2Fconfig.json"))
-        .header(TICKET_HEADER, "x")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 400);
-    let r = http
-        .put(format!("{base}/blobs/{id}"))
-        .header(TICKET_HEADER, "forged")
-        .body("evil")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 403);
+    let ask = |kind: TicketKind, file_id: &str, ticket: &str| TransferRequest {
+        kind,
+        file_id: file_id.into(),
+        ticket: ticket.into(),
+        offset: 0,
+    };
+    let probe = |ep: iroh::Endpoint, req: TransferRequest| {
+        let (node_id, node_addr) = (ticket.node_id.clone(), ticket.node_addr.clone());
+        async move { transport::probe(&ep, &node_id, &node_addr, &req).await.unwrap() }
+    };
+
+    // ...works for that endpoint.
+    let ok = probe(mine.clone(), ask(TicketKind::Download, &id, &ticket.ticket)).await;
+    assert_eq!(ok.status, 200, "{ok:?}");
+    assert_eq!(ok.size, 100);
+
+    // Forged tickets are refused.
+    let r = probe(mine.clone(), ask(TicketKind::Download, &id, "forged")).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    let r = probe(mine.clone(), ask(TicketKind::Upload, &id, "forged")).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    // A ticket for downloading can't be used to upload.
+    let r = probe(mine.clone(), ask(TicketKind::Upload, &id, &ticket.ticket)).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    // Ids that aren't file ids never reach the disk.
+    let r = probe(
+        mine.clone(),
+        ask(TicketKind::Download, "../config.json", &ticket.ticket),
+    )
+    .await;
+    assert_eq!(r.status, 400, "{r:?}");
+
+    // A stolen ticket is useless: it only works for the identity it was issued to.
+    let thief = transport::client_endpoint(&local_network()).await.unwrap();
+    let r = probe(thief, ask(TicketKind::Download, &id, &ticket.ticket)).await;
+    assert_eq!(r.status, 403, "{r:?}");
+
     assert_eq!(
         std::fs::read(laptop.blob_path(&id)).unwrap().len(),
         100,
@@ -272,7 +296,13 @@ async fn accounts_are_isolated() {
     assert!(devices(&other).await.is_empty());
     let secret = file_named(&laptop.client(), "secret.txt").await;
     let r: anyhow::Result<TransferTicket> = other
-        .post_empty(&format!("/api/files/{}/download", secret.id))
+        .post(
+            &format!("/api/files/{}/download", secret.id),
+            &CreateDownloadRequest {
+                client_node_id: "0".repeat(64),
+            },
+        )
         .await;
-    assert!(err_text(r).contains("not found"));
+    let msg = err_text(r);
+    assert!(msg.contains("not found"), "{msg}");
 }

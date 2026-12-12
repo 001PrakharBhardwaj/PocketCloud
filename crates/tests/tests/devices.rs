@@ -237,6 +237,7 @@ async fn pending_uploads_to_a_lost_device_disappear() {
                 blake3: blake3::hash(b"hello").to_hex().to_string(),
                 target_device_id: target,
                 folder_id: String::new(),
+                client_node_id: "0".repeat(64),
             },
         )
         .await
@@ -267,16 +268,9 @@ async fn registering_retires_the_sign_in_session() {
     .await
     .unwrap();
     let session = home.load().unwrap().user_token.unwrap();
-    commands::register(
-        &home,
-        "tablet".into(),
-        "test".into(),
-        "1GB".into(),
-        "127.0.0.1:9".into(),
-        None,
-    )
-    .await
-    .unwrap();
+    commands::register(&home, "tablet".into(), "test".into(), "1GB".into())
+        .await
+        .unwrap();
 
     let config = home.load().unwrap();
     assert!(

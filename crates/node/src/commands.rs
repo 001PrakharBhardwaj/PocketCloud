@@ -2,12 +2,12 @@
 
 use crate::api::{self, Coordinator};
 use crate::config::{Config, DeviceConfig, Home};
+use crate::transport;
 use anyhow::{bail, Context};
-use futures::StreamExt;
 use pocketcloud_proto::*;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 /// Coordinator client acting as the signed-in user.
 pub fn user_client(config: &Config) -> anyhow::Result<Coordinator> {
@@ -210,42 +210,16 @@ pub async fn change_password(
     Ok(())
 }
 
-/// The address of this machine on its local network.
-pub fn local_ip() -> Option<std::net::IpAddr> {
-    // Connecting a UDP socket sends nothing; it only picks the outgoing interface.
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    socket.local_addr().ok().map(|a| a.ip())
-}
-
-pub async fn register(
-    home: &Home,
-    name: String,
-    platform: String,
-    quota: String,
-    listen: String,
-    advertise: Option<String>,
-) -> anyhow::Result<()> {
+pub async fn register(home: &Home, name: String, platform: String, quota: String) -> anyhow::Result<()> {
     let mut config = home.load()?;
     if let Some(d) = &config.device {
         bail!("this device is already registered as '{}'", d.name);
     }
     validate_device_name(&name).map_err(anyhow::Error::msg)?;
     let quota_bytes = parse_quota(&quota)?;
-    let addr: std::net::SocketAddr = listen
-        .parse()
-        .with_context(|| format!("invalid listen address '{listen}'"))?;
-    let endpoint = match advertise {
-        Some(a) => a.trim_end_matches('/').to_string(),
-        None => {
-            let ip = if addr.ip().is_unspecified() {
-                local_ip().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))
-            } else {
-                addr.ip()
-            };
-            format!("http://{}", std::net::SocketAddr::new(ip, addr.port()))
-        }
-    };
+    // The device's permanent network identity.
+    let node_key = transport::new_node_key();
+    let node_id = transport::node_id_of(&transport::parse_key(&node_key)?);
     let api = user_client(&config)?;
     let resp: RegisterDeviceResponse = api
         .post(
@@ -254,7 +228,7 @@ pub async fn register(
                 name: name.clone(),
                 platform,
                 quota_bytes,
-                endpoint: endpoint.clone(),
+                node_id,
             },
         )
         .await?;
@@ -262,8 +236,7 @@ pub async fn register(
         id: resp.device_id,
         token: resp.device_token,
         name: name.clone(),
-        listen,
-        endpoint: endpoint.clone(),
+        node_key: Some(node_key),
     });
     // The device now signs in with its own token; the coordinator retired the session.
     config.user_token = None;
@@ -280,7 +253,6 @@ pub async fn register(
         "'{name}' joined your cloud, lending {} of storage.",
         human_bytes(quota_bytes)
     );
-    println!("Other devices will reach it at {endpoint}.");
     println!("Start it with `pocketcloud serve`.");
     Ok(())
 }
@@ -707,6 +679,7 @@ pub async fn put(
     let target = find_device(&config, &devices, &to)?;
 
     let (size, hash) = hash_file(&path).await?;
+    let endpoint = transport::client_endpoint(&config.network).await?;
     let ticket: TransferTicket = api
         .post(
             "/api/uploads",
@@ -716,6 +689,7 @@ pub async fn put(
                 blake3: hash,
                 target_device_id: target.id.clone(),
                 folder_id,
+                client_node_id: endpoint.id().to_string(),
             },
         )
         .await?;
@@ -726,17 +700,9 @@ pub async fn put(
         ticket.device_name
     );
     let started = Instant::now();
-    let file = tokio::fs::File::open(&path).await?;
-    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::with_capacity(file, 256 * 1024));
-    let resp = api::http_client()
-        .put(format!("{}/blobs/{}", ticket.endpoint, ticket.file_id))
-        .header(TICKET_HEADER, &ticket.ticket)
-        .header(reqwest::header::CONTENT_LENGTH, size)
-        .body(body)
-        .send()
-        .await
-        .with_context(|| format!("can't reach '{}' at {}", ticket.device_name, ticket.endpoint))?;
-    api::check(resp).await?;
+    let sent = transport::upload(&endpoint, &ticket, &path, size).await;
+    endpoint.close().await;
+    sent.map_err(|e| anyhow::anyhow!("couldn't upload to '{}': {e}", ticket.device_name))?;
     println!(
         "Stored '{lib_path}' on '{}' and verified ({}). id {}",
         ticket.device_name,
@@ -775,8 +741,14 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
     }
     let out = out.unwrap_or_else(|| PathBuf::from(&file.name));
     let out = if out.is_dir() { out.join(&file.name) } else { out };
+    let endpoint = transport::client_endpoint(&config.network).await?;
     let ticket: TransferTicket = api
-        .post_empty(&format!("/api/files/{}/download", file.id))
+        .post(
+            &format!("/api/files/{}/download", file.id),
+            &CreateDownloadRequest {
+                client_node_id: endpoint.id().to_string(),
+            },
+        )
         .await?;
 
     println!(
@@ -786,44 +758,26 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
         ticket.device_name
     );
     let started = Instant::now();
-    let resp = api::http_client()
-        .get(format!("{}/blobs/{}", ticket.endpoint, ticket.file_id))
-        .header(TICKET_HEADER, &ticket.ticket)
-        .send()
-        .await
-        .with_context(|| format!("can't reach '{}' at {}", ticket.device_name, ticket.endpoint))?;
-    let resp = api::check(resp).await?;
-
     // Write to a side file, check the hash, and only then put it in place.
     let part = out.with_file_name(format!(".{}.pocketcloud-part", file.name));
-    let mut dest = tokio::fs::File::create(&part)
-        .await
-        .with_context(|| format!("can't write {}", part.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut received = 0u64;
-    let mut stream = resp.bytes_stream();
-    let result: anyhow::Result<()> = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("download interrupted")?;
-            hasher.update(&chunk);
-            dest.write_all(&chunk).await?;
-            received += chunk.len() as u64;
-        }
-        dest.flush().await?;
-        if received != file.size {
-            bail!("download incomplete: got {received} of {} bytes", file.size);
-        }
-        if hasher.finalize().to_hex().as_str() != file.blake3 {
-            bail!("downloaded data does not match the original's hash");
-        }
-        Ok(())
-    }
+    let _ = tokio::fs::remove_file(&part).await;
+    let fetched = transport::download(
+        &endpoint,
+        &ticket.node_id,
+        &ticket.node_addr,
+        &ticket.file_id,
+        &ticket.ticket,
+        &part,
+        file.size,
+        &file.blake3,
+    )
     .await;
-    drop(dest);
-    if let Err(e) = result {
+    endpoint.close().await;
+    if let Err(e) = fetched {
         let _ = tokio::fs::remove_file(&part).await;
-        return Err(e);
+        bail!("couldn't download from '{}': {e}", ticket.device_name);
     }
+    let received = file.size;
     tokio::fs::rename(&part, &out).await?;
     println!(
         "Saved {} (original, verified, {}).",
@@ -884,6 +838,46 @@ pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Resu
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// Show this device's network settings, changing them first if asked.
+///
+/// `relay`: "default" (the free public relays), "none" (same network only) or
+/// the URL of your own relay. `bind`: a local address like 0.0.0.0:7070, or
+/// "any" for any port.
+pub fn network(home: &Home, relay: Option<String>, bind: Option<String>) -> anyhow::Result<()> {
+    // Without a setup yet, start one; never overwrite a setup that can't be read.
+    let mut config = if home.config_path().exists() {
+        home.load()?
+    } else {
+        Config::default()
+    };
+    let changing = relay.is_some() || bind.is_some();
+    if changing {
+        let mut settings = config.network.clone();
+        if let Some(relay) = relay {
+            let relay = relay.trim().to_string();
+            settings.relay = (relay != "default" && !relay.is_empty()).then_some(relay);
+        }
+        if let Some(bind) = bind {
+            let bind = bind.trim().to_string();
+            settings.bind = (bind != "any" && !bind.is_empty()).then_some(bind);
+        }
+        transport::check_settings(&settings)?;
+        config.network = settings;
+        home.save(&config)?;
+    }
+    let relay = match config.network.relay.as_deref() {
+        None => "default (free public relays)".to_string(),
+        Some("none" | "off" | "disabled") => "none (devices on the same network only)".to_string(),
+        Some(url) => url.to_string(),
+    };
+    println!("relay:   {relay}");
+    println!("address: {}", config.network.bind.as_deref().unwrap_or("any"));
+    if changing && config.device.is_some() {
+        println!("Restart `pocketcloud serve` on this device for the change to take effect.");
     }
     Ok(())
 }

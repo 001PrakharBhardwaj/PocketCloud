@@ -140,17 +140,7 @@ async fn files_in_transit_are_never_orphans() {
     let laptop = cloud.device("laptop", "1GB").await;
     let mut android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    let _: HeartbeatResponse = slow
-        .client()
-        .post(
-            "/api/devices/heartbeat",
-            &HeartbeatRequest {
-                endpoint: format!("http://127.0.0.1:{}", slow.port),
-                disk_free_bytes: 1 << 40,
-            },
-        )
-        .await
-        .unwrap();
+    beat(&slow).await;
     let api = laptop.client();
     let a = upload(&laptop, "android", None, "a.jpg", 1000).await;
     let b = upload(&laptop, "android", None, "b.jpg", 1000).await;

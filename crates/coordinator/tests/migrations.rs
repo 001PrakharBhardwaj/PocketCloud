@@ -46,12 +46,15 @@ async fn phase0_database_upgrades_with_data_intact() {
             ("f2".to_string(), "a.jpg (f2)".to_string(), 20, String::new()),
         ]
     );
-    let device = sqlx::query("SELECT name, quota_bytes FROM devices WHERE id = 'd1'")
+    let device = sqlx::query("SELECT name, quota_bytes, node_id, node_addr FROM devices WHERE id = 'd1'")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(device.get::<String, _>("name"), "android");
     assert_eq!(device.get::<i64, _>("quota_bytes"), 100);
+    // No network identity yet: the device adopts one on its first heartbeat.
+    assert_eq!(device.get::<Option<String>, _>("node_id"), None);
+    assert_eq!(device.get::<String, _>("node_addr"), "");
 
     // Existing sign-ins survive, with an id and a last-used time.
     let (id, last_used, client): (Option<String>, i64, String) =

@@ -46,9 +46,11 @@ pc android login  --server "$SERVER" --email me@example.com
 pc iphone  login  --server "$SERVER" --email me@example.com
 
 step "Every device joins the cloud and lends some storage"
-pc laptop  register --name laptop  --platform macos   --quota 1GB --listen 127.0.0.1:7101
-pc android register --name android --platform android --quota 2GB --listen 127.0.0.1:7102
-pc iphone  register --name iphone  --platform ios     --quota 5MB --listen 127.0.0.1:7103
+# All three run on this machine, so they talk directly, without the public relays.
+for d in laptop android iphone; do pc "$d" network --relay none --bind 127.0.0.1:0 >/dev/null; done
+pc laptop  register --name laptop  --platform macos   --quota 1GB
+pc android register --name android --platform android --quota 2GB
+pc iphone  register --name iphone  --platform ios     --quota 5MB
 for d in laptop android iphone; do start_node "$d"; done
 sleep 1.5
 pc laptop devices
@@ -140,13 +142,11 @@ pc visitor sessions
 pc visitor logout
 pc laptop devices >/dev/null && pass "devices keep working with their own keys" || fail "device lost access"
 
-step "Devices refuse requests without a valid ticket from the coordinator"
-FILE_ID=$(ls "$DEMO/laptop/blobs" | head -1)
-code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7101/blobs/$FILE_ID")
-[ "$code" = 401 ] && pass "no ticket: refused ($code)" || fail "no ticket: refused ($code)"
-code=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-pocketcloud-ticket: forged' "http://127.0.0.1:7101/blobs/$FILE_ID")
-[ "$code" = 403 ] && pass "forged ticket: refused ($code)" || fail "forged ticket: refused ($code)"
-code=$(curl -s -o /dev/null -w '%{http_code}' -H 'x-pocketcloud-ticket: forged' "http://127.0.0.1:7101/blobs/..%2F..%2Fconfig.json")
-[ "$code" = 400 ] && pass "path tricks: refused ($code)" || fail "path tricks: refused ($code)"
+step "Every device has its own network identity; connections must prove it"
+ids=$(for d in laptop android iphone; do sed -n 's/^  device identity *//p' "$DEMO/$d.log"; done)
+echo "$ids" | sed 's/^/   /'
+[ "$(echo "$ids" | grep -cE '^[0-9a-f]{64}$')" = 3 ] && pass "three identities" || fail "three identities"
+[ "$(echo "$ids" | sort -u | wc -l)" = 3 ] && pass "each one different" || fail "each one different"
+echo "   (tickets, forged tickets and path tricks are checked in crates/tests/tests/basics.rs)"
 
 printf '\n\033[1;32mAll checks passed.\033[0m Logs and data are in %s\n' "$DEMO"

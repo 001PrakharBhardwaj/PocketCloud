@@ -1,6 +1,6 @@
 //! The file index, transfers between devices and housekeeping.
 
-use super::devices::device_for_user;
+use super::devices::{check_node_id, device_address, device_for_user};
 use super::folders::{check_folder, ensure_name_free};
 use super::{is_unique_violation, ok};
 use crate::auth::{self, DeviceCtx, UserCtx};
@@ -87,20 +87,25 @@ pub(crate) async fn list_files(State(st): State<AppState>, user: UserCtx) -> App
     Ok(Json(all_files(&st, &user.user_id).await?))
 }
 
+/// Permission for the device with network identity `peer_node_id` to send
+/// (`Upload`) or fetch (`Download`) one file to or from the storage device `device_id`.
 pub(crate) async fn issue_ticket(
     pool: &SqlitePool,
     file_id: &str,
     device_id: &str,
+    peer_node_id: &str,
     kind: TicketKind,
     ttl: i64,
 ) -> anyhow::Result<String> {
     let ticket = auth::new_token();
     sqlx::query(
-        "INSERT INTO tickets (token_hash, file_id, device_id, kind, expires_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO tickets (token_hash, file_id, device_id, peer_node_id, kind, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(auth::hash_token(&ticket))
     .bind(file_id)
     .bind(device_id)
+    .bind(peer_node_id)
     .bind(kind.as_str())
     .bind(now_secs() + ttl)
     .execute(pool)
@@ -123,6 +128,7 @@ pub(crate) async fn create_upload(
     if req.size > i64::MAX as u64 {
         return Err(AppError::bad_request("file too large"));
     }
+    check_node_id(&req.client_node_id)?;
     let device = device_for_user(&st, &user.user_id, &req.target_device_id).await?;
     if !device.online {
         return Err(AppError::conflict(format!(
@@ -144,6 +150,7 @@ pub(crate) async fn create_upload(
 
     let file_id = Uuid::new_v4().to_string();
     let mut tx = crate::write_tx(&st.pool).await?;
+    let (node_id, node_addr) = device_address(&mut tx, &device.id, &device.name).await?;
     check_folder(&mut tx, &user.user_id, &req.folder_id).await?;
     ensure_name_free(&mut tx, &user.user_id, &req.folder_id, &req.name, None, None).await?;
     let inserted = sqlx::query(
@@ -176,6 +183,7 @@ pub(crate) async fn create_upload(
         &st.pool,
         &file_id,
         &device.id,
+        &req.client_node_id,
         TicketKind::Upload,
         UPLOAD_TICKET_SECS,
     )
@@ -184,8 +192,9 @@ pub(crate) async fn create_upload(
     Ok(Json(TransferTicket {
         file_id,
         ticket,
-        endpoint: device.endpoint,
         device_name: device.name,
+        node_id,
+        node_addr,
     }))
 }
 
@@ -227,7 +236,9 @@ pub(crate) async fn create_download(
     State(st): State<AppState>,
     user: UserCtx,
     Path(file_id): Path<String>,
+    Json(req): Json<CreateDownloadRequest>,
 ) -> AppResult<Json<TransferTicket>> {
+    check_node_id(&req.client_node_id)?;
     let file = file_for_user(&st, &user.user_id, &file_id).await?;
     match file.state {
         FileState::Available => {}
@@ -256,10 +267,15 @@ pub(crate) async fn create_download(
         )));
     }
     let device = device_for_user(&st, &user.user_id, &file.host_device_id).await?;
+    let (node_id, node_addr) = {
+        let mut conn = st.pool.acquire().await?;
+        device_address(&mut conn, &device.id, &device.name).await?
+    };
     let ticket = issue_ticket(
         &st.pool,
         &file.id,
         &device.id,
+        &req.client_node_id,
         TicketKind::Download,
         DOWNLOAD_TICKET_SECS,
     )
@@ -267,8 +283,9 @@ pub(crate) async fn create_download(
     Ok(Json(TransferTicket {
         file_id: file.id,
         ticket,
-        endpoint: device.endpoint,
         device_name: device.name,
+        node_id,
+        node_addr,
     }))
 }
 
@@ -370,10 +387,11 @@ pub(crate) async fn redeem_ticket(
     let row: Option<(String, String, i64, String, String, String)> = sqlx::query_as(
         "SELECT t.file_id, t.kind, f.size, f.blake3, f.state, f.host_device_id
          FROM tickets t JOIN files f ON f.id = t.file_id
-         WHERE t.token_hash = ? AND t.device_id = ? AND t.expires_at > ?",
+         WHERE t.token_hash = ? AND t.device_id = ? AND t.peer_node_id = ? AND t.expires_at > ?",
     )
     .bind(auth::hash_token(&req.ticket))
     .bind(&device.device_id)
+    .bind(&req.peer_node_id)
     .bind(now_secs())
     .fetch_optional(&st.pool)
     .await?;
