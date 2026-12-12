@@ -28,6 +28,7 @@ pub const OFFLINE_AFTER_SECS: i64 = 2;
 pub fn test_settings() -> Settings {
     Settings {
         offline_after_secs: OFFLINE_AFTER_SECS,
+        ..Settings::default()
     }
 }
 

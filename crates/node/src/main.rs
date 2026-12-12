@@ -42,6 +42,22 @@ enum Cmd {
         #[arg(long, env = "PC_PASSWORD", hide_env_values = true)]
         password: Option<String>,
     },
+    /// Sign out on this device.
+    Logout,
+    /// List your sign-in sessions, or end one.
+    Sessions {
+        #[command(subcommand)]
+        cmd: Option<SessionsCmd>,
+    },
+    /// Change your account password (signs out your other sign-ins).
+    Passwd {
+        /// Prompted for if not given.
+        #[arg(long, env = "PC_PASSWORD", hide_env_values = true)]
+        current: Option<String>,
+        /// Prompted for (twice) if not given.
+        #[arg(long, env = "PC_NEW_PASSWORD", hide_env_values = true)]
+        new: Option<String>,
+    },
     /// Add this device to your cloud.
     Register {
         /// A name you'll recognise, like "laptop" or "android".
@@ -132,6 +148,15 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum SessionsCmd {
+    /// End a sign-in session, e.g. on a computer you no longer use.
+    Revoke {
+        /// Its id from `pocketcloud sessions` (the first few characters are enough).
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum DeviceCmd {
     /// Give a device a new name.
     Rename {
@@ -182,6 +207,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             email,
             password,
         } => commands::auth(&home, server, email, password, false).await,
+        Cmd::Logout => commands::logout(&home).await,
+        Cmd::Sessions { cmd: None } => commands::sessions(&home).await,
+        Cmd::Sessions {
+            cmd: Some(SessionsCmd::Revoke { id }),
+        } => commands::revoke_session(&home, id).await,
+        Cmd::Passwd { current, new } => commands::change_password(&home, current, new).await,
         Cmd::Register {
             name,
             platform,

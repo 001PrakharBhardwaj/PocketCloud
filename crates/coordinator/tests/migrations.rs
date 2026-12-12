@@ -20,6 +20,7 @@ async fn phase0_database_upgrades_with_data_intact() {
         sqlx::raw_sql(PHASE0_SCHEMA).execute(&pool).await.unwrap();
         sqlx::raw_sql(
             "INSERT INTO users VALUES ('u1', 'me@example.com', 'hash', 1);
+             INSERT INTO sessions VALUES ('th1', 'u1', 7);
              INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, quota_bytes, created_at)
                VALUES ('d1', 'u1', 'android', 'android', 'th', 'http://x', 100, 1);
              INSERT INTO files VALUES ('f1', 'u1', 'a.jpg', 10, 'h', 'd1', 'available', 1);
@@ -51,6 +52,15 @@ async fn phase0_database_upgrades_with_data_intact() {
         .unwrap();
     assert_eq!(device.get::<String, _>("name"), "android");
     assert_eq!(device.get::<i64, _>("quota_bytes"), 100);
+
+    // Existing sign-ins survive, with an id and a last-used time.
+    let (id, last_used, client): (Option<String>, i64, String) =
+        sqlx::query_as("SELECT id, last_used_at, client FROM sessions WHERE token_hash = 'th1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(id.map(|i| i.len()), Some(16));
+    assert_eq!((last_used, client.as_str()), (7, ""));
 
     // Device names are unique among active devices only.
     let add = |id: &'static str| {

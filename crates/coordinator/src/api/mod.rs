@@ -24,6 +24,13 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/api/signup", post(accounts::signup))
         .route("/api/login", post(accounts::login))
+        .route("/api/logout", post(accounts::logout))
+        .route("/api/sessions", get(accounts::list_sessions))
+        .route(
+            "/api/sessions/{id}",
+            axum::routing::delete(accounts::revoke_session),
+        )
+        .route("/api/account/password", post(accounts::change_password))
         .route(
             "/api/devices",
             get(devices::list_devices).post(devices::register_device),

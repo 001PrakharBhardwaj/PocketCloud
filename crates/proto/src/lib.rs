@@ -31,6 +31,44 @@ pub struct TokenResponse {
     pub user_id: String,
 }
 
+pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MAX_PASSWORD_LEN: usize = 1024;
+
+/// Check a new password.
+pub fn validate_password(password: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!("password must be at least {MIN_PASSWORD_LEN} characters"));
+    }
+    if password.len() > MAX_PASSWORD_LEN {
+        return Err(format!("password must be at most {MAX_PASSWORD_LEN} bytes"));
+    }
+    Ok(())
+}
+
+/// A sign-in session (devices have their own credentials and are not sessions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: String,
+    /// The app that signed in, as it described itself.
+    pub client: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    /// This is the session making the request.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordResponse {
+    /// Other sign-in sessions that were signed out.
+    pub signed_out_sessions: u64,
+}
+
 // ---------- devices ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,9 +453,38 @@ pub fn human_ago(ts: i64, now: i64) -> String {
     }
 }
 
+/// A length of time for people: "30 days", "1 hour", "45 seconds".
+pub fn human_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    let (n, unit) = match secs {
+        0..=59 => (secs, "second"),
+        60..=3599 => (secs / 60, "minute"),
+        3600..=86399 => (secs / 3600, "hour"),
+        _ => (secs / 86400, "day"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(human_duration(1), "1 second");
+        assert_eq!(human_duration(2), "2 seconds");
+        assert_eq!(human_duration(3600), "1 hour");
+        assert_eq!(human_duration(30 * 24 * 3600), "30 days");
+    }
+
+    #[test]
+    fn passwords_are_checked() {
+        assert!(validate_password("short").is_err());
+        assert!(validate_password("long enough").is_ok());
+        assert!(validate_password(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err());
+        // Length counts characters, not bytes.
+        assert!(validate_password("пароль12").is_ok());
+    }
 
     #[test]
     fn sizes_parse() {

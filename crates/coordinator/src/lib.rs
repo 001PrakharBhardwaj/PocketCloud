@@ -6,6 +6,7 @@
 pub mod api;
 mod auth;
 mod error;
+mod limits;
 
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
@@ -23,12 +24,27 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 pub struct Settings {
     /// A device that has not sent a heartbeat for this long is offline.
     pub offline_after_secs: i64,
+    /// A sign-in session not used for this long expires.
+    pub session_idle_secs: i64,
+    /// Window over which sign-in attempts are counted.
+    pub auth_window_secs: u64,
+    /// Failed sign-ins (or password checks) allowed per account in the window.
+    pub max_failures_per_account: usize,
+    /// Failed sign-ins allowed per IP address in the window, across all accounts.
+    pub max_failures_per_ip: usize,
+    /// New accounts allowed per IP address in the window.
+    pub max_signups_per_ip: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             offline_after_secs: pocketcloud_proto::OFFLINE_AFTER_SECS,
+            session_idle_secs: 30 * 24 * 3600,
+            auth_window_secs: 15 * 60,
+            max_failures_per_account: 5,
+            max_failures_per_ip: 30,
+            max_signups_per_ip: 5,
         }
     }
 }
@@ -37,12 +53,16 @@ impl Default for Settings {
 pub struct AppState {
     pub pool: SqlitePool,
     pub settings: Arc<Settings>,
+    pub(crate) limiter: Arc<limits::Limiter>,
 }
 
 impl AppState {
     pub fn new(pool: SqlitePool, settings: Settings) -> Self {
         Self {
             pool,
+            limiter: Arc::new(limits::Limiter::new(Duration::from_secs(
+                settings.auth_window_secs,
+            ))),
             settings: Arc::new(settings),
         }
     }

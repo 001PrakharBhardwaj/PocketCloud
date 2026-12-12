@@ -28,8 +28,12 @@ pub async fn auth(
 ) -> anyhow::Result<()> {
     let password = match password {
         Some(p) => p,
+        None if signup => new_password_prompt("Choose a password: ")?,
         None => rpassword::prompt_password("Password: ")?,
     };
+    if signup {
+        validate_password(&password).map_err(anyhow::Error::msg)?;
+    }
     let api = Coordinator::new(&server, None);
     let path = if signup { "/api/signup" } else { "/api/login" };
     let resp: TokenResponse = api
@@ -43,6 +47,14 @@ pub async fn auth(
         .await?;
 
     let mut config = home.load().unwrap_or_default();
+    // Replacing an earlier sign-in here: end it rather than leave it active.
+    if let Some(old) = config.user_token.take() {
+        if !config.server.is_empty() {
+            let _: anyhow::Result<OkResponse> = Coordinator::new(&config.server, Some(old))
+                .post_empty("/api/logout")
+                .await;
+        }
+    }
     if !config.server.is_empty() && config.server != server {
         // A different cloud: the old device registration doesn't apply.
         config.device = None;
@@ -60,6 +72,140 @@ pub async fn auth(
     );
     if config.device.is_none() {
         println!("Next: add this device with `pocketcloud register --name <name> --quota <size>`.");
+    }
+    Ok(())
+}
+
+/// Ask for a new password twice and check it.
+fn new_password_prompt(prompt: &str) -> anyhow::Result<String> {
+    let password = rpassword::prompt_password(prompt)?;
+    validate_password(&password).map_err(anyhow::Error::msg)?;
+    if rpassword::prompt_password("Type it again: ")? != password {
+        bail!("the passwords don't match");
+    }
+    Ok(password)
+}
+
+/// Sign out on this device: end the sign-in session and forget its token.
+pub async fn logout(home: &Home) -> anyhow::Result<()> {
+    let mut config = home.load()?;
+    let Some(token) = config.user_token.take() else {
+        if let Some(device) = &config.device {
+            bail!(
+                "there's no sign-in to end here: this device ('{}') is a member of your cloud with its own key. \
+                 To take it out of your cloud, run `pocketcloud device remove this`",
+                device.name
+            );
+        }
+        bail!("you're not signed in here");
+    };
+    let result: anyhow::Result<OkResponse> = Coordinator::new(&config.server, Some(token))
+        .post_empty("/api/logout")
+        .await;
+    home.save(&config)?;
+    match result {
+        Ok(_) => println!("Signed out."),
+        // Already ended (revoked, expired, or the password changed): nothing left to do.
+        Err(e) if api::failure_status(&e) == Some(401) => println!("Signed out."),
+        Err(e) => println!(
+            "Signed out on this device, but the server couldn't be told ({e:#}). \
+             That sign-in stops working by itself after 30 days without use, \
+             or end it now from another device with `pocketcloud sessions revoke`."
+        ),
+    }
+    Ok(())
+}
+
+/// List the account's sign-in sessions.
+pub async fn sessions(home: &Home) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let list: Vec<SessionInfo> = user_client(&config)?.get("/api/sessions").await?;
+    let now = now_secs();
+    if list.is_empty() {
+        println!("No sign-in sessions are active.");
+    } else {
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|s| {
+                vec![
+                    if s.current {
+                        format!("{} (this one)", s.id)
+                    } else {
+                        s.id.clone()
+                    },
+                    s.client.clone(),
+                    human_ago(s.created_at, now),
+                    human_ago(s.last_used_at, now),
+                ]
+            })
+            .collect();
+        print_table(&["SESSION", "APP", "SIGNED IN", "LAST USED"], &rows);
+    }
+    println!("Devices in your cloud connect with their own keys; see `pocketcloud devices`.");
+    Ok(())
+}
+
+/// End a sign-in session (by id, or a unique prefix of it).
+pub async fn revoke_session(home: &Home, id: String) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let list: Vec<SessionInfo> = api.get("/api/sessions").await?;
+    let matches: Vec<&SessionInfo> = list
+        .iter()
+        .filter(|s| !id.is_empty() && s.id.starts_with(&id))
+        .collect();
+    let session = match matches.as_slice() {
+        [one] => *one,
+        [] => bail!("no sign-in session '{id}' (see `pocketcloud sessions`)"),
+        _ => bail!("'{id}' matches several sessions; type more of its id"),
+    };
+    let _: OkResponse = api.delete(&format!("/api/sessions/{}", session.id)).await?;
+    if session.current {
+        let mut config = config.clone();
+        config.user_token = None;
+        home.save(&config)?;
+        println!("Ended this sign-in; you're signed out here.");
+    } else {
+        println!("Ended sign-in session {} ({}).", session.id, session.client);
+    }
+    Ok(())
+}
+
+/// Change the account password. Other sign-ins are signed out; devices stay connected.
+pub async fn change_password(
+    home: &Home,
+    current: Option<String>,
+    new: Option<String>,
+) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let current = match current {
+        Some(p) => p,
+        None => rpassword::prompt_password("Current password: ")?,
+    };
+    let new = match new {
+        Some(p) => p,
+        None => new_password_prompt("New password: ")?,
+    };
+    validate_password(&new).map_err(anyhow::Error::msg)?;
+    if new == current {
+        bail!("the new password is the same as the current one");
+    }
+    let resp: ChangePasswordResponse = api
+        .post(
+            "/api/account/password",
+            &ChangePasswordRequest {
+                current_password: current,
+                new_password: new,
+            },
+        )
+        .await?;
+    println!("Password changed.");
+    if resp.signed_out_sessions > 0 {
+        println!(
+            "Signed out {} elsewhere. Your devices stay connected.",
+            plural(resp.signed_out_sessions as usize, "other sign-in")
+        );
     }
     Ok(())
 }

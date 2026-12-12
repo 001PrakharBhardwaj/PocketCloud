@@ -131,6 +131,15 @@ step "Health check: every device checks its disk against the library"
 pc laptop status
 pc laptop status | grep -q "No problems found" && pass "every file is where the cloud expects it" || fail "status reports problems"
 
+step "Account security: change the password; devices stay connected, old sign-ins end"
+PC_NEW_PASSWORD="an-even-better-password" pc laptop passwd
+if out=$(pc visitor login --server "$SERVER" --email me@example.com 2>&1); then fail "old password should be refused"; fi
+echo "   $out"; pass "the old password no longer works"
+PC_PASSWORD="an-even-better-password" pc visitor login --server "$SERVER" --email me@example.com
+pc visitor sessions
+pc visitor logout
+pc laptop devices >/dev/null && pass "devices keep working with their own keys" || fail "device lost access"
+
 step "Devices refuse requests without a valid ticket from the coordinator"
 FILE_ID=$(ls "$DEMO/laptop/blobs" | head -1)
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7101/blobs/$FILE_ID")

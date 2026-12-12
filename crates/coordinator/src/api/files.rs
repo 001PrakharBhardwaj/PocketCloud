@@ -399,8 +399,16 @@ pub async fn janitor(st: AppState) {
     const ABANDON_AFTER_SECS: i64 = 2 * UPLOAD_TICKET_SECS;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-        if let Err(e) = janitor_pass(&st.pool, now_secs(), ABANDON_AFTER_SECS).await {
+        let now = now_secs();
+        if let Err(e) = janitor_pass(&st.pool, now, ABANDON_AFTER_SECS).await {
             tracing::warn!("housekeeping failed: {e}");
+        }
+        let expired = sqlx::query("DELETE FROM sessions WHERE last_used_at < ?")
+            .bind(now - st.settings.session_idle_secs)
+            .execute(&st.pool)
+            .await;
+        if let Err(e) = expired {
+            tracing::warn!("could not remove expired sessions: {e}");
         }
     }
 }

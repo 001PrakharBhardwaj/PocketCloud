@@ -60,6 +60,12 @@ impl Coordinator {
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
+        // Shown in the sessions list, so people can tell their sign-ins apart.
+        .user_agent(format!(
+            "pocketcloud/{} ({})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        ))
         .build()
         .expect("http client")
 }
