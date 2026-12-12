@@ -106,6 +106,10 @@ and a laptop at home, iroh's free public relays carry the still-encrypted traffi
 port forwarding, VPN or account with anyone is needed. On Android, run the device app
 inside [Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
 
+To try it on a Windows laptop and an Android phone without building anything, follow
+[Try PocketCloud on your own devices](docs/try-it-on-your-devices.md): it uses ready-made
+programs from this repository's Actions. To build it yourself:
+
 ```bash
 cargo build --release
 ```

@@ -1,0 +1,61 @@
+name: Build
+
+# Ready-to-run programs for trying PocketCloud on real devices, downloadable
+# from each run's "Artifacts" section (kept for 30 days).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p pocketcloud -p pocketcloud-coordinator
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/pocketcloud.exe target/release/pocketcloud-coordinator.exe dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketcloud-windows-x86_64
+          path: dist/
+          retention-days: 30
+
+  android:
+    name: Android for Termux (arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          # The runner comes with the Android NDK. API level 24 is Android 7,
+          # the oldest Termux supports.
+          TOOLS="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLS/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLS/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLS/llvm-ar"
+          cargo build --release --locked --target aarch64-linux-android -p pocketcloud
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/aarch64-linux-android/release/pocketcloud dist/
+          file dist/pocketcloud
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pocketcloud-android-arm64-termux
+          path: dist/
+          retention-days: 30
