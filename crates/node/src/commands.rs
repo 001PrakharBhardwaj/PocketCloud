@@ -303,6 +303,7 @@ pub fn status_text(f: &FileInfo) -> String {
         (FileState::Available, None) if f.host_online => "available".into(),
         (FileState::Available, _) => "unavailable (device offline)".into(),
         (FileState::Lost, _) => "lost (device removed)".into(),
+        (FileState::Missing, _) => "missing from device".into(),
     }
 }
 
@@ -611,6 +612,11 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
             lib.file_path(file),
             file.host_device_name
         ),
+        FileState::Missing => bail!(
+            "'{}' is missing from '{}': the device no longer has it. If its storage was disconnected or restored from a backup, put the file back and it will be found again",
+            lib.file_path(file),
+            file.host_device_name
+        ),
         FileState::Available | FileState::Deleting => {}
     }
     if !file.host_online {
@@ -734,6 +740,103 @@ pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Resu
         }
     }
     Ok(())
+}
+
+/// A health summary: devices, how many files are reachable, and any problems.
+pub async fn status(home: &Home) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let api = user_client(&config)?;
+    let devices: Vec<DeviceInfo> = api.get("/api/devices").await?;
+    let lib = library(&api).await?;
+    print!("{}", status_report(&devices, &lib, now_secs()));
+    Ok(())
+}
+
+/// The text `pocketcloud status` prints.
+pub fn status_report(devices: &[DeviceInfo], lib: &Library, now: i64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let online = devices.iter().filter(|d| d.online).count();
+    let _ = writeln!(out, "Devices: {online} of {} online", devices.len());
+    for d in devices {
+        let status = if d.online {
+            "online".to_string()
+        } else {
+            format!("offline, seen {}", human_ago(d.last_seen, now))
+        };
+        let _ = writeln!(
+            out,
+            "  {:<20} {:<24} {} used, {} free",
+            d.name,
+            status,
+            human_bytes(d.used_bytes),
+            human_bytes(d.free_bytes)
+        );
+    }
+
+    let files: Vec<&FileInfo> = lib
+        .files
+        .iter()
+        .filter(|f| f.state != FileState::Deleting)
+        .collect();
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let _ = writeln!(
+        out,
+        "\nLibrary: {}, {}, {}",
+        plural(files.len(), "file"),
+        plural(lib.folders.len(), "folder"),
+        human_bytes(total)
+    );
+    let count = |pred: &dyn Fn(&FileInfo) -> bool| files.iter().filter(|f| pred(f)).count();
+    let lines = [
+        (count(&|f| f.available), "available"),
+        (
+            count(&|f| f.state == FileState::Available && !f.host_online),
+            "unavailable (device offline)",
+        ),
+        (count(&|f| f.moving_to.is_some()), "moving to another device"),
+        (count(&|f| f.state == FileState::Pending), "uploading"),
+        (
+            count(&|f| f.state == FileState::Missing),
+            "missing from their device",
+        ),
+        (count(&|f| f.state == FileState::Lost), "lost (device removed)"),
+    ];
+    for (n, what) in lines {
+        if n > 0 {
+            let _ = writeln!(out, "  {n:>6}  {what}");
+        }
+    }
+
+    let mut problems: Vec<String> = files
+        .iter()
+        .filter_map(|f| match f.state {
+            FileState::Missing => Some(format!(
+                "  {}: missing from '{}'. Put the file back on that device, or delete it with `pocketcloud rm`",
+                lib.file_path(f),
+                f.host_device_name
+            )),
+            FileState::Lost => Some(format!(
+                "  {}: lost with '{}'. Delete it with `pocketcloud rm`, or keep it listed as a record",
+                lib.file_path(f),
+                f.host_device_name
+            )),
+            _ => None,
+        })
+        .collect();
+    problems.sort();
+    if problems.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nNo problems found: every file is where your cloud expects it."
+        );
+    } else {
+        let _ = writeln!(out, "\nNeeds attention:");
+        for p in problems {
+            let _ = writeln!(out, "{p}");
+        }
+    }
+    out
 }
 
 /// Rename a device.
@@ -927,6 +1030,17 @@ pub async fn device_remove(
             .iter()
             .filter(|f| f.host_device_id == device.id)
             .collect();
+        let missing = files.iter().filter(|f| f.state == FileState::Missing).count();
+        if missing > 0 {
+            bail!(
+                "{} on '{}' {} missing, so {} be moved. Delete {} with `pocketcloud rm`, or remove the device with --lost",
+                plural(missing, "file"),
+                device.name,
+                if missing == 1 { "is" } else { "are" },
+                if missing == 1 { "it can't" } else { "they can't" },
+                if missing == 1 { "it" } else { "them" },
+            );
+        }
         if files.iter().any(|f| f.state == FileState::Pending) {
             bail!(
                 "a file is still uploading to '{}'; wait for it to finish and try again",

@@ -18,12 +18,12 @@ file and can open any file from any device.
 ## Architecture
 
 - `crates/proto`: wire types shared by every component, plus small helpers (sizes, hashes, time). Change it carefully: it is the contract.
-- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files, folders, relocations).
+- `crates/coordinator`: control plane. axum + SQLite (sqlx). A library (`lib.rs`: `open_db`, `serve`, `AppState`, `Settings`) plus a thin `main.rs`. API handlers are in `src/api/` (accounts, devices, files, folders, relocations, inventory).
 - `crates/node`: the `pocketcloud` app every device runs. A library (`commands`, `node`, `api`, `config`) plus a thin CLI `main.rs`. `node.rs` is the storage node: it accepts and serves files over HTTP after checking tickets with the coordinator, sends heartbeats, and runs queued work.
 - `crates/tests`: end-to-end tests. `src/lib.rs` is a harness that runs a real coordinator and several real devices in one process (temp folders, fast timers).
 - `scripts/demo.sh`: human-readable end-to-end demo with three simulated devices.
 
-Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/api/files/{id}/download`), then talks directly to the storage device, which redeems the ticket with the coordinator before moving any bytes. Uploads are reserve → stream and verify → commit. Moves (`relocations.rs`) queue a fetch job for the target device, which pulls the file from the source with a ticket, verifies it, then completes the move; completing switches the file's home and queues a delete for the old copy in one transaction. A device deletes local bytes only when the coordinator definitely refused (4xx), never on a network error: the request may have gone through.
+Transfer flow: client asks the coordinator for a **ticket** (`/api/uploads`, `/api/files/{id}/download`), then talks directly to the storage device, which redeems the ticket with the coordinator before moving any bytes. Uploads are reserve → stream and verify → commit. Moves (`relocations.rs`) queue a fetch job for the target device, which pulls the file from the source with a ticket, verifies it, then completes the move; completing switches the file's home and queues a delete for the old copy in one transaction. A device deletes local bytes only when the coordinator definitely refused (4xx), never on a network error: the request may have gone through. Every minute each device reports its stored files (`inventory.rs`): files it should have but doesn't become `missing` (and `available` again if they reappear); files it has that the library doesn't expect are set aside in `orphaned/` for 7 days, never deleted outright. The node holds its storage lock from the scan until it has acted on the answer.
 
 ## Working rules
 

@@ -43,6 +43,7 @@ struct NodeState {
     removed_signal: Notify,
     blobs: PathBuf,
     incoming: PathBuf,
+    orphaned: PathBuf,
 }
 
 struct NodeError(StatusCode, String);
@@ -78,6 +79,8 @@ pub struct NodeOptions {
     pub listener: Option<tokio::net::TcpListener>,
     /// How often to send a heartbeat (and pick up queued work).
     pub heartbeat_interval: Duration,
+    /// How often to check stored files against the library (also done at start).
+    pub inventory_interval: Duration,
     /// Stops the node. If `None`, it runs until Ctrl-C or SIGTERM.
     pub shutdown: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
@@ -87,6 +90,7 @@ impl Default for NodeOptions {
         Self {
             listener: None,
             heartbeat_interval: Duration::from_secs(HEARTBEAT_INTERVAL_SECS),
+            inventory_interval: Duration::from_secs(INVENTORY_INTERVAL_SECS),
             shutdown: None,
         }
     }
@@ -109,6 +113,7 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
         removed_signal: Notify::new(),
         blobs: home.blobs(),
         incoming: home.incoming(),
+        orphaned: home.orphaned(),
     });
 
     // Uploads cut off by an earlier shutdown can't be resumed in Phase 0.
@@ -149,11 +154,16 @@ pub async fn run(home: Home, config: Config, options: NodeOptions) -> anyhow::Re
         device.clone(),
         options.heartbeat_interval,
     )));
+    let inventory = AbortOnDrop(tokio::spawn(inventory_loop(
+        state.clone(),
+        options.inventory_interval,
+    )));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
 
     drop(heartbeat);
+    drop(inventory);
     if state.removed.load(Ordering::SeqCst) {
         return Err(left_cloud(&home));
     }
@@ -306,6 +316,117 @@ async fn delete_local(state: &NodeState, id: &str) -> bool {
 /// The coordinator definitely refused (as opposed to "we couldn't reach it").
 fn refused(e: &anyhow::Error) -> bool {
     matches!(failure_status(e), Some(s) if (400..500).contains(&s))
+}
+
+/// Orphaned files are kept this long before being deleted.
+const ORPHAN_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+
+async fn inventory_loop(state: Arc<NodeState>, interval: Duration) {
+    loop {
+        match check_storage(&state).await {
+            Ok(()) => {}
+            // The heartbeat notices a removal and stops the node.
+            Err(e) if failure_status(&e) == Some(401) => return,
+            Err(e) => tracing::warn!("storage check skipped: {e:#}"),
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// Compare the files on disk with what the library expects here.
+async fn check_storage(state: &NodeState) -> anyhow::Result<()> {
+    {
+        // Nothing may arrive or leave between the scan and acting on the answer.
+        let _guard = state.storage.lock().await;
+        let files = scan_blobs(&state.blobs).await?;
+        let resp: InventoryResponse = state
+            .coordinator
+            .post("/api/devices/inventory", &InventoryRequest { files })
+            .await?;
+        if resp.missing > 0 {
+            tracing::warn!(
+                "{} stored file(s) are missing from this device's disk",
+                resp.missing
+            );
+        }
+        if resp.restored > 0 {
+            tracing::info!("{} missing file(s) found again", resp.restored);
+        }
+        for id in resp.orphans {
+            if let Ok(id) = checked_id(&id) {
+                set_aside(state, &id).await;
+            }
+        }
+    }
+    purge_orphans(&state.orphaned).await;
+    Ok(())
+}
+
+/// Every stored file (name and size). Fails rather than return a partial list,
+/// which would make files look missing.
+async fn scan_blobs(dir: &std::path::Path) -> anyhow::Result<Vec<InventoryEntry>> {
+    let mut files = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .with_context(|| format!("can't read {}", dir.display()))?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Only files this app named; anything else isn't ours to report.
+        if checked_id(name).ok().as_deref() != Some(name) {
+            continue;
+        }
+        let meta = entry.metadata().await?;
+        if meta.is_file() {
+            files.push(InventoryEntry {
+                id: name.to_string(),
+                size: meta.len(),
+            });
+        }
+    }
+    Ok(files)
+}
+
+/// Move a file the library doesn't expect here out of the way, without deleting it.
+async fn set_aside(state: &NodeState, id: &str) {
+    let to = state.orphaned.join(id);
+    let result = async {
+        tokio::fs::create_dir_all(&state.orphaned).await?;
+        tokio::fs::rename(state.blobs.join(id), &to).await?;
+        // Start the clock for deletion now, not when the file was written.
+        let file = std::fs::OpenOptions::new().write(true).open(&to)?;
+        file.set_modified(std::time::SystemTime::now())
+    }
+    .await;
+    match result {
+        Ok(()) => tracing::warn!(
+            file_id = %id,
+            "this file isn't in your library; moved it to {} (deleted after 7 days)",
+            to.display()
+        ),
+        Err(e) => tracing::warn!(file_id = %id, "could not set aside an unexpected file: {e}"),
+    }
+}
+
+/// Delete set-aside files once they have been kept long enough.
+async fn purge_orphans(dir: &std::path::Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now() - ORPHAN_KEEP;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let old = entry
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff);
+        if old {
+            match tokio::fs::remove_file(entry.path()).await {
+                Ok(()) => tracing::info!("deleted {} (set aside 7 days ago)", entry.path().display()),
+                Err(e) => tracing::warn!("could not delete {}: {e}", entry.path().display()),
+            }
+        }
+    }
 }
 
 /// Files pulled from other devices at the same time.

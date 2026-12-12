@@ -56,6 +56,11 @@ impl Home {
     pub fn incoming(&self) -> PathBuf {
         self.root.join("incoming")
     }
+    /// Stored files the library didn't expect on this device, set aside for a
+    /// while before they are deleted.
+    pub fn orphaned(&self) -> PathBuf {
+        self.root.join("orphaned")
+    }
 
     /// Set stored files aside after this device left the cloud. Nothing is deleted:
     /// if the device was written off by mistake, its data is still on disk.

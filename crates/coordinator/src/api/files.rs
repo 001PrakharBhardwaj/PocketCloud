@@ -238,6 +238,13 @@ pub(crate) async fn create_download(
             file.name, file.host_device_name
         )))
         }
+        FileState::Missing => {
+            return Err(AppError::conflict(format!(
+                "'{}' is missing from '{}': the device no longer has it. If its storage was \
+                 disconnected or restored from a backup, put the file back and it will be found again",
+                file.name, file.host_device_name
+            )))
+        }
         FileState::Deleting => return Err(AppError::not_found("file not found")),
     }
     if !file.host_online {

@@ -54,7 +54,7 @@ impl DeviceRow {
 const DEVICE_SELECT: &str = "
     SELECT d.id, d.name, d.platform, d.endpoint, d.quota_bytes, d.disk_free_bytes, d.last_seen, d.signed_off,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
-                AND f.state IN ('available', 'deleting')), 0) AS used_bytes,
+                AND f.state IN ('available', 'missing', 'deleting')), 0) AS used_bytes,
       COALESCE((SELECT SUM(size) FROM files f WHERE f.host_device_id = d.id
                 AND f.state = 'pending'), 0)
       + COALESCE((SELECT SUM(size) FROM relocations r WHERE r.target_device_id = d.id
@@ -196,7 +196,7 @@ pub(crate) async fn remove_device(
 
     let (count, bytes): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM files
-         WHERE host_device_id = ? AND state IN ('available', 'pending')",
+         WHERE host_device_id = ? AND state IN ('available', 'missing', 'pending')",
     )
     .bind(&id)
     .fetch_one(&mut *tx)
@@ -228,12 +228,13 @@ pub(crate) async fn remove_device(
 async fn forget_device_files(conn: &mut SqliteConnection, device_id: &str) -> AppResult<u64> {
     super::relocations::cancel_for_device(conn, device_id, "a device in the move was removed").await?;
     // Its finished files can't be reached any more: keep them listed, marked lost.
-    let lost =
-        sqlx::query("UPDATE files SET state = 'lost' WHERE host_device_id = ? AND state = 'available'")
-            .bind(device_id)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
+    let lost = sqlx::query(
+        "UPDATE files SET state = 'lost' WHERE host_device_id = ? AND state IN ('available', 'missing')",
+    )
+    .bind(device_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
     // Unfinished uploads and files already being deleted simply disappear.
     sqlx::query("DELETE FROM tickets WHERE device_id = ? OR file_id IN (SELECT id FROM files WHERE host_device_id = ? AND state IN ('pending', 'deleting'))")
         .bind(device_id)

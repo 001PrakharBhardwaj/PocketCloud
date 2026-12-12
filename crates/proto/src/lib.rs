@@ -151,6 +151,9 @@ pub enum FileState {
     Deleting,
     /// Its device was removed from the cloud as lost, so the data is gone.
     Lost,
+    /// A storage check found its device no longer has the bytes (or they
+    /// changed size). It becomes available again if they reappear.
+    Missing,
 }
 
 impl FileState {
@@ -160,6 +163,7 @@ impl FileState {
             FileState::Available => "available",
             FileState::Deleting => "deleting",
             FileState::Lost => "lost",
+            FileState::Missing => "missing",
         }
     }
 
@@ -169,9 +173,37 @@ impl FileState {
             "available" => Some(FileState::Available),
             "deleting" => Some(FileState::Deleting),
             "lost" => Some(FileState::Lost),
+            "missing" => Some(FileState::Missing),
             _ => None,
         }
     }
+}
+
+/// A device checks its stored files against the library this often.
+pub const INVENTORY_INTERVAL_SECS: u64 = 60;
+
+/// One file a device has on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryEntry {
+    pub id: String,
+    pub size: u64,
+}
+
+/// Every file a device has on disk, sent so the coordinator can compare it with the library.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryRequest {
+    pub files: Vec<InventoryEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InventoryResponse {
+    /// Files on the device that the library doesn't expect there. The device
+    /// sets them aside (it does not delete them outright).
+    pub orphans: Vec<String>,
+    /// Files newly found missing from the device.
+    pub missing: u64,
+    /// Missing files that are back.
+    pub restored: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

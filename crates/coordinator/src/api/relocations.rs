@@ -96,6 +96,12 @@ pub(crate) async fn relocate_file(
                 file.name
             )))
         }
+        FileState::Missing => {
+            return Err(AppError::conflict(format!(
+                "'{}' is missing from '{}', so it can't be moved",
+                file.name, file.host_device_name
+            )))
+        }
         FileState::Deleting => return Err(AppError::not_found("file not found")),
     }
     let target = device_for_user(&st, &user.user_id, &req.target_device_id).await?;

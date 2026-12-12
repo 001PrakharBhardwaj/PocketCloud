@@ -64,6 +64,8 @@ enum Cmd {
     Serve,
     /// Show your devices, whether they are online, and their free space.
     Devices,
+    /// Check the health of your cloud: devices, files, and anything that needs attention.
+    Status,
     /// Manage a device: rename it, change its storage, or remove it from your cloud.
     Device {
         #[command(subcommand)]
@@ -189,6 +191,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => commands::register(&home, name, platform, quota, listen, advertise).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
         Cmd::Devices => commands::devices(&home).await,
+        Cmd::Status => commands::status(&home).await,
         Cmd::Device { cmd } => match cmd {
             DeviceCmd::Rename { name, new_name } => commands::device_rename(&home, name, new_name).await,
             DeviceCmd::Quota { name, size } => commands::device_quota(&home, name, size).await,

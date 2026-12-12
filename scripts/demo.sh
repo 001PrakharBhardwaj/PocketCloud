@@ -127,6 +127,10 @@ pc laptop ls -r
 pc android get Documents/note.txt -o "$DEMO/files/note-copy.txt"
 cmp "$DEMO/files/note.txt" "$DEMO/files/note-copy.txt" && pass "the iPhone's note lives on, now on the laptop" || fail "note lost"
 
+step "Health check: every device checks its disk against the library"
+pc laptop status
+pc laptop status | grep -q "No problems found" && pass "every file is where the cloud expects it" || fail "status reports problems"
+
 step "Devices refuse requests without a valid ticket from the coordinator"
 FILE_ID=$(ls "$DEMO/laptop/blobs" | head -1)
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:7101/blobs/$FILE_ID")

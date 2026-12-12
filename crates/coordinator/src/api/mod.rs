@@ -8,11 +8,13 @@ mod accounts;
 mod devices;
 mod files;
 mod folders;
+mod inventory;
 mod relocations;
 
 pub use files::janitor;
 
 use crate::AppState;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pocketcloud_proto::OkResponse;
@@ -31,6 +33,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(devices::update_device).delete(devices::remove_device),
         )
         .route("/api/devices/heartbeat", post(devices::heartbeat))
+        // A device with many files sends a long list.
+        .route(
+            "/api/devices/inventory",
+            post(inventory::inventory).layer(DefaultBodyLimit::max(64 << 20)),
+        )
         .route("/api/devices/offline", post(devices::go_offline))
         .route("/api/ops/ack", post(devices::ack_ops))
         .route("/api/files", get(files::list_files))

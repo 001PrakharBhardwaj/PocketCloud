@@ -113,6 +113,7 @@ impl Cloud {
             home,
             port,
             dir,
+            inventory_interval: Duration::from_secs(3600),
             running: None,
             cloud_url: self.url.clone(),
         }
@@ -159,6 +160,9 @@ pub struct Device {
     pub port: u16,
     pub dir: TempDir,
     pub cloud_url: String,
+    /// How often the node checks its stored files. Long by default so tests that
+    /// tamper with stored files aren't disturbed; storage tests shorten it.
+    pub inventory_interval: Duration,
     running: Option<(oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>)>,
 }
 
@@ -177,6 +181,7 @@ impl Device {
         let options = NodeOptions {
             listener: Some(listener),
             heartbeat_interval: HEARTBEAT,
+            inventory_interval: self.inventory_interval,
             shutdown: Some(Box::pin(async {
                 let _ = stopped.await;
             })),
