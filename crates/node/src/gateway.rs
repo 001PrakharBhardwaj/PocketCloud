@@ -30,7 +30,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE, USER_AGENT, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE, REFERRER_POLICY, USER_AGENT, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -87,6 +87,8 @@ impl Gateway {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new()
             .route("/", get(index))
+            .route("/app.js", get(script))
+            .route("/app.css", get(style))
             .route("/api/{*path}", any(forward))
             .route("/gateway/media-key", post(media_key))
             .route(
@@ -190,13 +192,35 @@ impl From<TransferError> for Failure {
 
 // ---------- pages ----------
 
+/// What the web interface may load: only its own files, from this gateway.
+const PAGE_POLICY: &str = "default-src 'self'; img-src 'self' blob:; media-src 'self'; \
+     script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; \
+     base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
 async fn index() -> impl IntoResponse {
+    page("text/html; charset=utf-8", include_str!("web/index.html"))
+}
+
+async fn script() -> impl IntoResponse {
+    page("text/javascript; charset=utf-8", include_str!("web/app.js"))
+}
+
+async fn style() -> impl IntoResponse {
+    page("text/css; charset=utf-8", include_str!("web/app.css"))
+}
+
+/// One of the web interface's own files. Always checked for a newer version,
+/// so an updated gateway is picked up at once.
+fn page(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     (
         [
-            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CONTENT_TYPE, content_type),
             (CACHE_CONTROL, "no-cache"),
+            (CONTENT_SECURITY_POLICY, PAGE_POLICY),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (REFERRER_POLICY, "no-referrer"),
         ],
-        include_str!("web/index.html"),
+        body,
     )
 }
 

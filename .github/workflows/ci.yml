@@ -32,3 +32,20 @@ jobs:
       - name: End-to-end demo
         if: matrix.os == 'ubuntu-latest'
         run: ./scripts/demo.sh
+      - uses: actions/setup-node@v4
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: 22
+      - name: Web interface in a real browser
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm ci --prefix scripts/web-check
+          npx --prefix scripts/web-check playwright install --with-deps chromium
+          ./scripts/web-check.sh
+      - name: Web interface screenshots
+        if: always() && matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-check
+          path: .web-check/*.png
+          if-no-files-found: ignore

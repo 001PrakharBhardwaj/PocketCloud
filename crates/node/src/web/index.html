@@ -1,5 +1,103 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PocketCloud</title></head>
-<body><h1>PocketCloud</h1><p>The web interface is on its way.</p></body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="PocketCloud">
+  <title>PocketCloud</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">PocketCloud</div>
+    <nav class="tabs" hidden>
+      <button type="button" data-view="files" class="tab active">Files</button>
+      <button type="button" data-view="devices" class="tab">Devices</button>
+    </nav>
+    <button type="button" id="sign-out" class="link" hidden>Sign out</button>
+  </header>
+
+  <main>
+    <!-- Sign in -->
+    <section id="sign-in" class="card narrow" hidden>
+      <h1>Sign in</h1>
+      <p class="muted">Use the account you created for your cloud.</p>
+      <form id="sign-in-form">
+        <label>Email <input name="email" type="email" autocomplete="username" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit" class="primary">Sign in</button>
+      </form>
+    </section>
+
+    <!-- Library -->
+    <section id="files" hidden>
+      <div class="toolbar">
+        <nav id="crumbs" class="crumbs" aria-label="Folder"></nav>
+        <div class="actions">
+          <button type="button" id="new-folder">New folder</button>
+          <button type="button" id="upload" class="primary">Upload</button>
+        </div>
+      </div>
+      <ul id="listing" class="listing"></ul>
+      <p id="empty" class="empty muted" hidden>This folder is empty.</p>
+    </section>
+
+    <!-- Devices -->
+    <section id="devices" hidden>
+      <ul id="device-list" class="devices"></ul>
+    </section>
+  </main>
+
+  <!-- File details and viewer -->
+  <dialog id="viewer" class="sheet">
+    <div class="sheet-head">
+      <h2 id="viewer-title"></h2>
+      <button type="button" class="close" data-close aria-label="Close">✕</button>
+    </div>
+    <div id="viewer-media" class="media"></div>
+    <p id="viewer-facts" class="muted"></p>
+    <div class="sheet-actions">
+      <a id="viewer-download" class="button primary" href="#">Download original</a>
+      <button type="button" id="viewer-rename">Rename</button>
+      <button type="button" id="viewer-move">Move to folder</button>
+      <button type="button" id="viewer-relocate">Store on another device</button>
+      <button type="button" id="viewer-delete" class="danger">Delete</button>
+    </div>
+  </dialog>
+
+  <!-- Upload -->
+  <dialog id="uploader" class="sheet">
+    <div class="sheet-head">
+      <h2>Upload</h2>
+      <button type="button" class="close" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="upload-form">
+      <label class="files-pick">Files <input id="upload-files" type="file" multiple required></label>
+      <fieldset>
+        <legend>Store on</legend>
+        <div id="upload-targets" class="targets"></div>
+      </fieldset>
+      <p id="upload-summary" class="muted"></p>
+      <button type="submit" class="primary">Upload</button>
+    </form>
+    <ul id="upload-progress" class="progress-list"></ul>
+  </dialog>
+
+  <!-- Choosing a folder or device -->
+  <dialog id="chooser" class="sheet">
+    <div class="sheet-head">
+      <h2 id="chooser-title"></h2>
+      <button type="button" class="close" data-close aria-label="Close">✕</button>
+    </div>
+    <form id="chooser-form">
+      <div id="chooser-options" class="targets"></div>
+      <button type="submit" class="primary" id="chooser-ok">OK</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
 </html>

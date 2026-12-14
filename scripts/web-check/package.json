@@ -1,0 +1,8 @@
+{
+  "name": "pocketcloud-web-check",
+  "private": true,
+  "description": "Drives the PocketCloud web interface in a real browser. Run ../web-check.sh.",
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

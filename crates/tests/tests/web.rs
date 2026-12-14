@@ -118,7 +118,24 @@ async fn a_browser_signs_in_browses_uploads_and_views() {
     // The page itself.
     let page = browser.http.get(browser.url("/")).send().await.unwrap();
     assert_eq!(page.status(), StatusCode::OK);
-    assert!(page.text().await.unwrap().contains("PocketCloud"));
+    let policy = page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(policy.contains("script-src 'self'"), "{policy}");
+    assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
+    let html = page.text().await.unwrap();
+    assert!(html.contains("PocketCloud"));
+    // The interface's own files, each with the type a browser will run it as.
+    for (path, kind) in [("/app.js", "text/javascript"), ("/app.css", "text/css")] {
+        assert!(html.contains(&format!("\"{path}\"")), "the page loads {path}");
+        let asset = browser.http.get(browser.url(path)).send().await.unwrap();
+        assert_eq!(asset.status(), StatusCode::OK, "{path}");
+        let content_type = asset.headers()["content-type"].to_str().unwrap().to_string();
+        assert!(content_type.starts_with(kind), "{path}: {content_type}");
+        assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
+        assert!(!asset.bytes().await.unwrap().is_empty());
+    }
 
     // Not signed in: the coordinator's refusal comes through.
     let (status, _) = error_of(

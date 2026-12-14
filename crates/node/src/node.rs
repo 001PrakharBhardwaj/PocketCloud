@@ -184,8 +184,13 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
     if state.removed.load(Ordering::SeqCst) {
         return Err(left_cloud(&home));
     }
-    // Tell the coordinator right away instead of waiting for the timeout.
-    let _: Result<OkResponse, _> = state.coordinator.post_empty("/api/devices/offline").await;
+    // Tell the coordinator right away instead of waiting for the timeout. Only a
+    // courtesy: if the coordinator can't be reached, don't hold up stopping.
+    let _ = tokio::time::timeout(
+        OFFLINE_NOTICE_PATIENCE,
+        state.coordinator.post_empty::<OkResponse>("/api/devices/offline"),
+    )
+    .await;
     println!(
         "'{}' is now offline. Its files stay in the library and show as unavailable.",
         device.name
@@ -224,8 +229,11 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// How long a stopping node waits to tell the coordinator it's going offline.
+const OFFLINE_NOTICE_PATIENCE: Duration = Duration::from_secs(3);
+
 /// Ctrl-C, or SIGTERM from a service manager.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

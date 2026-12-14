@@ -263,3 +263,22 @@ async fn a_wrong_server_address_is_explained() {
         assert!(msg.contains(expect), "{server}: {msg}");
     }
 }
+
+#[tokio::test]
+async fn a_device_stops_promptly_when_the_coordinator_has_vanished() {
+    let mut cloud = Cloud::start().await;
+    let cable = cloud.behind_cable().await;
+    cloud.signup().await;
+    let mut laptop = cloud.device("laptop", "1GB").await;
+    // The coordinator's machine loses power: it never answers again, and says nothing.
+    cable.cut();
+    // Stopping (the user quits, or Windows shuts down) still finishes quickly; the
+    // goodbye to the coordinator is only a courtesy.
+    let started = std::time::Instant::now();
+    laptop.stop().await.expect("stops cleanly");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(8),
+        "stopping took {:?}",
+        started.elapsed()
+    );
+}

@@ -83,6 +83,28 @@ impl Cloud {
         }
     }
 
+    /// Route devices that join from now on through a cable that can be cut: a
+    /// stand-in that passes each request on to the coordinator. Once cut, it
+    /// keeps connections open but never answers again, as when the
+    /// coordinator's machine freezes or loses power mid-conversation.
+    pub async fn behind_cable(&mut self) -> Cable {
+        let coordinator = pocketcloud_net::parse_cloud_address(&self.url).expect("cloud address");
+        let key = iroh::SecretKey::generate();
+        let front = pocketcloud_coordinator::api_endpoint(key, &local_network())
+            .await
+            .expect("stand-in endpoint");
+        self.url = pocketcloud_coordinator::cloud_address(&front);
+        let back = pocketcloud_net::coordinator_client(&coordinator)
+            .await
+            .expect("client endpoint");
+        let (cut, cut_seen) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(pass_on(front, back, coordinator, cut_seen));
+        Cable {
+            cut,
+            _task: AbortOnDrop(task),
+        }
+    }
+
     /// Direct access to the coordinator's database, for setting up situations
     /// the API can't create (such as data from an older version).
     pub async fn db(&self) -> sqlx::SqlitePool {
@@ -187,6 +209,93 @@ impl Drop for Cloud {
             task.abort();
         }
     }
+}
+
+/// See [`Cloud::behind_cable`].
+pub struct Cable {
+    cut: tokio::sync::watch::Sender<bool>,
+    _task: AbortOnDrop,
+}
+
+impl Cable {
+    /// From now on, nothing gets through, and nothing says so.
+    pub fn cut(&self) {
+        self.cut.send_replace(true);
+    }
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Pass every request stream that arrives at `front` on to the coordinator
+/// until the cable is cut. After that nothing moves, but nothing is closed
+/// either (closing would tell the other side), so whoever is waiting waits.
+async fn pass_on(
+    front: iroh::Endpoint,
+    back: iroh::Endpoint,
+    coordinator: iroh::EndpointAddr,
+    cut: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    while let Some(incoming) = front.accept().await {
+        let (back, coordinator, cut) = (back.clone(), coordinator.clone(), cut.clone());
+        tasks.spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            if *cut.borrow() {
+                return std::future::pending().await;
+            }
+            let Ok(upstream) = back.connect(coordinator, pocketcloud_net::API_ALPN).await else {
+                return;
+            };
+            let mut streams = tokio::task::JoinSet::new();
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let Ok((up_send, up_recv)) = upstream.open_bi().await else {
+                    break;
+                };
+                streams.spawn(carry(recv, up_send, cut.clone()));
+                streams.spawn(carry(up_recv, send, cut.clone()));
+            }
+            // Keep both connections open for as long as the cable exists.
+            let _keep = (conn, upstream, streams);
+            std::future::pending::<()>().await
+        });
+    }
+}
+
+/// Copy one direction of a stream until it ends or the cable is cut.
+async fn carry(
+    mut from: iroh::endpoint::RecvStream,
+    mut to: iroh::endpoint::SendStream,
+    mut cut: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if *cut.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = cut.changed() => break,
+            read = from.read(&mut buf) => match read {
+                Ok(Some(n)) => {
+                    if to.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+                _ => {
+                    let _ = to.finish();
+                    return;
+                }
+            },
+        }
+    }
+    // Cut: hold both ends, silently.
+    let _keep = (from, to);
+    std::future::pending::<()>().await
 }
 
 /// A simulated device: its own home folder, port and storage node.

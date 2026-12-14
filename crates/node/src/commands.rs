@@ -977,10 +977,10 @@ pub async fn remove(home: &Home, query: String, recursive: bool) -> anyhow::Resu
 /// Serve the web interface until Ctrl-C.
 pub async fn web(home: &Home, listen: String) -> anyhow::Result<()> {
     let config = home.load()?;
-    let gateway = crate::gateway::Gateway::new(home, &config).await?;
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("can't listen on {listen}"))?;
+    let gateway = crate::gateway::Gateway::new(home, &config).await?;
     let addr = listener.local_addr()?;
     println!("PocketCloud web is running: open http://{addr} in a browser.");
     if addr.ip().is_unspecified() {
@@ -991,10 +991,7 @@ pub async fn web(home: &Home, listen: String) -> anyhow::Result<()> {
         println!("  It's plain HTTP: only do this on a network you trust.");
     }
     println!("  Press Ctrl-C to stop.");
-    crate::gateway::serve(gateway, listener, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
+    crate::gateway::serve(gateway, listener, crate::node::shutdown_signal()).await
 }
 
 /// Show this device's network settings, changing them first if asked.

@@ -63,11 +63,15 @@ and moves between devices keep retrying the same way.
 ```
 crates/
   proto/         shared API types (the contract between all parts)
+  net/           networking shared by the coordinator and devices (iroh, cloud addresses)
   coordinator/   control plane: axum + SQLite
     migrations/  numbered database migrations (applied automatically on start)
-  node/          `pocketcloud`, the app every device runs (client + storage node)
+  node/          `pocketcloud`, the app every device runs (client, storage node, web gateway)
+    src/web/     the web interface (plain HTML, CSS and JavaScript, built into the app)
   tests/         end-to-end tests: a real coordinator and several devices in one process
-scripts/demo.sh  end-to-end demo with three simulated devices
+scripts/
+  demo.sh        end-to-end demo with three simulated devices
+  web-check.sh   drives the web interface in a real browser (Chromium via Playwright)
 ```
 
 ## Try it in one minute
@@ -188,11 +192,13 @@ pocketcloud logout
 pocketcloud web --listen 0.0.0.0:8800
 ```
 
-and open `http://<laptop-address>:8800` in Safari. The browser signs in with your account;
-photos and videos stream from whichever device stores them (videos can seek), and uploads
-go to the device you choose. It's plain HTTP, so use it only on a network you trust (your home
-Wi-Fi, or Tailscale when you're out). The web interface itself arrives in the next step;
-for now the gateway serves its API.
+and open `http://<laptop-address>:8800` in Safari. Sign in with your account to browse the
+library and its folders, see which device holds each file and whether it's online, view
+photos and play videos and music (streamed from whichever device stores them; videos can
+seek), download originals, upload to the device you choose (each shows its free space),
+rename, move between folders or devices, and delete. The Devices tab shows each device's
+storage. In Safari, *Share → Add to Home Screen* gives it an icon. It's plain HTTP, so use it
+only on a network you trust (your home Wi-Fi, or Tailscale when you're out).
 
 Networking needs no setup. To change it on a device, use `pocketcloud network`:
 `--relay none` keeps traffic on your own network, `--relay <url>` uses your own

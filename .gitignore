@@ -2,3 +2,5 @@
 *.db
 *.db-*
 /.demo
+/.web-check
+node_modules/
