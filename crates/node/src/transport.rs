@@ -327,6 +327,65 @@ pub async fn upload(
     result
 }
 
+/// A file arriving from a storage device, from some offset.
+pub struct IncomingFile {
+    /// The file's whole size, as the device holds it.
+    pub size: u64,
+    /// The bytes from the requested offset to the end.
+    pub recv: RecvStream,
+    conn: Connection,
+}
+
+impl IncomingFile {
+    /// Read the next piece into `buf`; `None` at the end of the file.
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransferError> {
+        self.recv.read(buf).await.map_err(interrupted)
+    }
+
+    /// Done with it (whether or not everything was read).
+    pub fn close(self) {
+        self.conn.close(0u32.into(), b"done");
+    }
+}
+
+/// Ask a storage device for a file, starting `offset` bytes in. The bytes are
+/// not verified here: the caller reads them, and checks the hash if it reads
+/// the whole file.
+pub async fn open_download(
+    endpoint: &Endpoint,
+    node_id: &str,
+    node_addr: &str,
+    file_id: &str,
+    ticket: &str,
+    offset: u64,
+) -> Result<IncomingFile, TransferError> {
+    let conn = connect(endpoint, node_id, node_addr).await?;
+    let opened = async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
+        let request = TransferRequest {
+            kind: TicketKind::Download,
+            file_id: file_id.to_string(),
+            ticket: ticket.to_string(),
+            offset,
+        };
+        write_message(&mut send, &request).await.map_err(interrupted)?;
+        send.finish().map_err(interrupted)?;
+        let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
+        if reply.status != 200 {
+            return Err(TransferError::from_reply(reply));
+        }
+        Ok((reply.size, recv))
+    }
+    .await;
+    match opened {
+        Ok((size, recv)) => Ok(IncomingFile { size, recv, conn }),
+        Err(e) => {
+            conn.close(0u32.into(), b"done");
+            Err(e)
+        }
+    }
+}
+
 /// Fetch a file into `part`, continuing from whatever `part` already holds,
 /// and verify it. Returns how many bytes were already there. On a hash
 /// mismatch `part` is deleted; after an interruption it is kept for resuming.
@@ -352,27 +411,15 @@ pub async fn download(
         have = 0;
     }
     let resumed_from = have;
-    let conn = connect(endpoint, node_id, node_addr).await?;
+    let mut incoming = open_download(endpoint, node_id, node_addr, file_id, ticket, have).await?;
     let result = async {
-        let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
-        let request = TransferRequest {
-            kind: TicketKind::Download,
-            file_id: file_id.to_string(),
-            ticket: ticket.to_string(),
-            offset: have,
-        };
-        write_message(&mut send, &request).await.map_err(interrupted)?;
-        send.finish().map_err(interrupted)?;
-        let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
-        if reply.status != 200 {
-            return Err(TransferError::from_reply(reply));
-        }
-        if reply.size != size {
+        if incoming.size != size {
             return Err(TransferError::Refused {
                 status: 409,
                 message: "the stored copy has the wrong size".into(),
             });
         }
+        let recv = &mut incoming.recv;
         let mut out = tokio::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -407,7 +454,7 @@ pub async fn download(
         Ok(resumed_from)
     }
     .await;
-    conn.close(0u32.into(), b"done");
+    incoming.close();
     if matches!(result, Err(TransferError::Corrupt(_))) {
         let _ = tokio::fs::remove_file(part).await;
     }

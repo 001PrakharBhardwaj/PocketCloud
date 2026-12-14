@@ -72,6 +72,13 @@ enum Cmd {
     },
     /// Run this device's storage node so it can store and serve files.
     Serve,
+    /// Open PocketCloud in a web browser: serve the web interface here, for
+    /// this machine or (with --listen 0.0.0.0:8800) for phones on your network.
+    Web {
+        /// Where to serve it. Plain HTTP: only use a network you trust.
+        #[arg(long, default_value = "127.0.0.1:8800")]
+        listen: String,
+    },
     /// Show or change how this device connects to your other devices.
     Network {
         /// Relay that connects devices on different networks: "default" (free
@@ -227,6 +234,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             quota,
         } => commands::register(&home, name, platform, quota).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
+        Cmd::Web { listen } => commands::web(&home, listen).await,
         Cmd::Network { relay, bind } => commands::network(&home, relay, bind),
         Cmd::Devices => commands::devices(&home).await,
         Cmd::Status => commands::status(&home).await,

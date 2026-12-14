@@ -2611,10 +2611,12 @@ name = "pocketcloud"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "blake3",
  "bytes",
  "clap",
  "fs2",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2684,6 +2686,9 @@ dependencies = [
  "pocketcloud-coordinator",
  "pocketcloud-net",
  "pocketcloud-proto",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
  "sqlx",
  "tempfile",
  "tokio",

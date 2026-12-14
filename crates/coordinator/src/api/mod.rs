@@ -57,7 +57,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/files/{id}",
-            axum::routing::patch(files::update_file).delete(files::delete_file),
+            get(files::get_file)
+                .patch(files::update_file)
+                .delete(files::delete_file),
         )
         .route("/api/files/{id}/download", post(files::create_download))
         .route("/api/files/{id}/commit", post(files::commit_file))

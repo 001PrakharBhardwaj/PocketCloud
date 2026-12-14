@@ -31,6 +31,8 @@ pub struct Coordinator {
     /// For messages: which server this is.
     server: String,
     token: Option<String>,
+    /// How requests introduce themselves (the sessions list shows it).
+    agent: Option<String>,
     link: Link,
 }
 
@@ -68,8 +70,39 @@ impl Coordinator {
         Self {
             server: describe_server(server),
             token,
+            agent: None,
             link,
         }
+    }
+
+    /// The same coordinator (and connection), acting with another sign-in.
+    pub fn with_token(&self, token: Option<String>) -> Self {
+        Self {
+            token,
+            ..self.clone()
+        }
+    }
+
+    /// The same, introducing itself as `agent` instead of as this app.
+    pub fn with_agent(&self, agent: String) -> Self {
+        Self {
+            agent: Some(agent),
+            ..self.clone()
+        }
+    }
+
+    /// Send a request and return the answer as it is: status and body.
+    pub async fn forward(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<(u16, Bytes)> {
+        let reply = self
+            .send(method, path, body)
+            .await
+            .with_context(|| format!("cannot reach the PocketCloud server at {}", self.server))?;
+        Ok((reply.status, reply.body))
     }
 
     pub async fn get<R: DeserializeOwned>(&self, path: &str) -> anyhow::Result<R> {
@@ -115,6 +148,9 @@ impl Coordinator {
             Link::Invalid(why) => anyhow::bail!("{why}"),
             Link::Http { base, http } => {
                 let mut req = http.request(method, format!("{base}{path}"));
+                if let Some(agent) = &self.agent {
+                    req = req.header(USER_AGENT, agent);
+                }
                 if let Some(t) = &self.token {
                     req = req.bearer_auth(t);
                 }
@@ -128,7 +164,13 @@ impl Coordinator {
             }
             Link::Iroh(link) => tokio::time::timeout(
                 REQUEST_TIMEOUT,
-                link.send(method, path, self.token.as_deref(), body),
+                link.send(
+                    method,
+                    path,
+                    self.token.as_deref(),
+                    self.agent.clone().unwrap_or_else(user_agent),
+                    body,
+                ),
             )
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the server didn't answer in time"))),
@@ -212,6 +254,7 @@ impl IrohLink {
         method: Method,
         path: &str,
         token: Option<&str>,
+        agent: String,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<Reply> {
         // A connection that broke while idle is only noticed when used: then
@@ -229,7 +272,7 @@ impl IrohLink {
             .method(method)
             .uri(path)
             .header(HOST, "coordinator")
-            .header(USER_AGENT, user_agent());
+            .header(USER_AGENT, agent);
         if let Some(t) = token {
             request = request.header(AUTHORIZATION, format!("Bearer {t}"));
         }

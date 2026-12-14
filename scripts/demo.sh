@@ -98,6 +98,19 @@ echo "$out" | sed 's/^/   /'
 echo "$out" | grep -q "continued from 8.0 MB" && pass "only the missing 12 MB was sent" || fail "download did not continue"
 cmp "$DEMO/files/holiday.jpg" "$DEMO/files/goa-beach.jpg" && pass "and the result is byte-for-byte identical" || fail "resumed download differs"
 
+step "A web browser (as on the iPhone) uses PocketCloud through the laptop's gateway"
+"$BIN/pocketcloud" --home "$DEMO/laptop" web --listen 127.0.0.1:8800 >"$DEMO/web.log" 2>&1 & PIDS[web]=$!
+WEB="http://127.0.0.1:8800"
+for _ in $(seq 50); do curl -sf "$WEB/" >/dev/null && break; sleep 0.1; done
+TOKEN=$(curl -sf "$WEB/api/login" -H 'content-type: application/json' \
+  -d "{\"email\":\"me@example.com\",\"password\":\"$PC_PASSWORD\"}" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+[ -n "$TOKEN" ] && pass "signed in from the browser" || fail "browser sign-in"
+curl -sf "$WEB/files/$PHOTO_ID/content" -H "authorization: Bearer $TOKEN" -o "$DEMO/files/goa-web.jpg"
+cmp "$DEMO/files/holiday.jpg" "$DEMO/files/goa-web.jpg" && pass "the photo streams from the phone, whole and verified" || fail "web download differs"
+curl -sf "$WEB/files/$PHOTO_ID/content" -H "authorization: Bearer $TOKEN" -H 'range: bytes=1000-1999' -o "$DEMO/files/goa-part"
+cmp "$DEMO/files/goa-part" <(tail -c +1001 "$DEMO/files/holiday.jpg" | head -c 1000) && pass "byte ranges work (videos can seek)" || fail "range request"
+kill "${PIDS[web]}"; wait "${PIDS[web]}" 2>/dev/null || true; unset "PIDS[web]"
+
 step "Capacity is enforced: the iPhone only lends 5 MB"
 if out=$(pc laptop put "$DEMO/files/holiday.jpg" --to iphone 2>&1); then fail "upload should be refused"; fi
 echo "   $out"; pass "upload refused with a clear reason"

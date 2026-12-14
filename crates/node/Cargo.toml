@@ -13,6 +13,8 @@ path = "src/main.rs"
 pocketcloud-proto = { workspace = true }
 pocketcloud-net = { workspace = true }
 anyhow = { workspace = true }
+axum = { workspace = true }
+futures = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
 fs2 = "0.4"

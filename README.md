@@ -182,6 +182,18 @@ pocketcloud passwd                        # signs out your other sign-ins; devic
 pocketcloud logout
 ```
 
+**From a web browser** (the iPhone, for example): on the laptop, run
+
+```bash
+pocketcloud web --listen 0.0.0.0:8800
+```
+
+and open `http://<laptop-address>:8800` in Safari. The browser signs in with your account;
+photos and videos stream from whichever device stores them (videos can seek), and uploads
+go to the device you choose. It's plain HTTP, so use it only on a network you trust (your home
+Wi-Fi, or Tailscale when you're out). The web interface itself arrives in the next step;
+for now the gateway serves its API.
+
 Networking needs no setup. To change it on a device, use `pocketcloud network`:
 `--relay none` keeps traffic on your own network, `--relay <url>` uses your own
 [relay](https://github.com/n0-computer/iroh/tree/main/iroh-relay), and `--bind 0.0.0.0:7071`

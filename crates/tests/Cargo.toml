@@ -13,6 +13,9 @@ pocketcloud-net = { workspace = true }
 pocketcloud-proto = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }
 iroh = { workspace = true }

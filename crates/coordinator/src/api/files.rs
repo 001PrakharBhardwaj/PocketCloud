@@ -83,6 +83,14 @@ pub(crate) async fn all_files(st: &AppState, user_id: &str) -> AppResult<Vec<Fil
     Ok(rows.into_iter().map(|r| r.into_info(st, now)).collect())
 }
 
+pub(crate) async fn get_file(
+    State(st): State<AppState>,
+    user: UserCtx,
+    Path(file_id): Path<String>,
+) -> AppResult<Json<FileInfo>> {
+    Ok(Json(file_for_user(&st, &user.user_id, &file_id).await?))
+}
+
 pub(crate) async fn list_files(State(st): State<AppState>, user: UserCtx) -> AppResult<Json<Vec<FileInfo>>> {
     Ok(Json(all_files(&st, &user.user_id).await?))
 }
