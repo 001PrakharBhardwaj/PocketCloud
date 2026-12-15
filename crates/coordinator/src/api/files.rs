@@ -77,8 +77,18 @@ pub(crate) async fn file_for_user(st: &AppState, user_id: &str, file_id: &str) -
 
 /// Every file the user can see, on every device, online or not.
 pub(crate) async fn all_files(st: &AppState, user_id: &str) -> AppResult<Vec<FileInfo>> {
+    let mut conn = st.pool.acquire().await?;
+    all_files_in(&mut conn, st, user_id).await
+}
+
+/// [`all_files`], read on `conn` (in a transaction, for a consistent view).
+pub(crate) async fn all_files_in(
+    conn: &mut SqliteConnection,
+    st: &AppState,
+    user_id: &str,
+) -> AppResult<Vec<FileInfo>> {
     let sql = format!("{FILE_SELECT} WHERE f.user_id = ? AND f.state != 'deleting' ORDER BY f.name, f.id");
-    let rows: Vec<FileRow> = sqlx::query_as(&sql).bind(user_id).fetch_all(&st.pool).await?;
+    let rows: Vec<FileRow> = sqlx::query_as(&sql).bind(user_id).fetch_all(&mut *conn).await?;
     let now = now_secs();
     Ok(rows.into_iter().map(|r| r.into_info(st, now)).collect())
 }

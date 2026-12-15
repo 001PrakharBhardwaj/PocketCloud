@@ -2,7 +2,8 @@
 
 use crate::api::{self, Coordinator};
 use crate::config::{Config, DeviceConfig, Home};
-use crate::transport::{self, TransferError};
+use crate::copies;
+use crate::transport::{self, Grant, ReadPass, TransferError};
 use anyhow::{bail, Context};
 use pocketcloud_proto::*;
 use std::path::{Path, PathBuf};
@@ -425,14 +426,98 @@ pub fn status_text(f: &FileInfo) -> String {
     }
 }
 
-fn file_row(name: String, f: &FileInfo) -> Vec<String> {
+/// How a file's state reads in a listing made from this device's copy of the
+/// library: whether its device is on can't be checked.
+pub fn offline_status_text(f: &FileInfo, this_device: &str) -> String {
+    match f.state {
+        FileState::Available if f.host_device_id == this_device => "available (on this device)".into(),
+        FileState::Available => "not checked".into(),
+        _ => status_text(f),
+    }
+}
+
+/// Whether a listing is live, or made from this device's copy of the library
+/// (then holding this device's id).
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Live,
+    Copy(&'a str),
+}
+
+fn file_row(name: String, f: &FileInfo, source: Source) -> Vec<String> {
     vec![
         name,
         human_bytes(f.size),
         f.host_device_name.clone(),
-        status_text(f),
+        match source {
+            Source::Live => status_text(f),
+            Source::Copy(this_device) => offline_status_text(f, this_device),
+        },
         f.id[..8].to_string(),
     ]
+}
+
+/// The coordinator didn't answer at all (as opposed to answering with a refusal).
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    api::failure_status(e).is_none()
+}
+
+/// How long a command that can fall back on this device's copy of the
+/// library waits for a coordinator that was unreachable a moment ago.
+const QUICK_PATIENCE: Duration = Duration::from_secs(3);
+
+/// The coordinator, for a command that can fall back on this device's copy
+/// of the library: if this device's storage node found it unreachable a
+/// moment ago, don't wait long for it.
+fn client_for_reading(home: &Home, config: &Config) -> anyhow::Result<Coordinator> {
+    let api = user_client(config)?;
+    Ok(match copies::read_contact(home) {
+        Some(contact) if contact.recently_unreachable(now_secs()) => api.with_patience(QUICK_PATIENCE),
+        _ => api,
+    })
+}
+
+/// This device's copy of the library, for when the coordinator can't be
+/// reached (`why`). Fails with `why` if there is none.
+fn library_copy(
+    home: &Home,
+    config: &Config,
+    why: anyhow::Error,
+    listing: bool,
+) -> anyhow::Result<(Library, String)> {
+    let (kept, this_device) = match (&config.device, copies::read_library(home)) {
+        (Some(device), Some(kept)) => (kept, device.id.clone()),
+        (Some(_), None) => {
+            return Err(why.context(
+                "this device has no copy of the library to show meanwhile (it keeps one while \
+                 `pocketcloud serve` runs and the coordinator can be reached)",
+            ))
+        }
+        (None, _) => {
+            return Err(why.context(
+                "this computer isn't one of your cloud's devices, so it keeps no copy of the \
+                 library to show meanwhile",
+            ))
+        }
+    };
+    // The copy was current when it was received, and whenever the
+    // coordinator last answered this device since.
+    let last_answer = copies::read_contact(home).and_then(|c| c.last_answer);
+    let as_of = last_answer.unwrap_or(0).max(kept.kept_at);
+    let as_of = human_ago(as_of, now_secs());
+    if listing {
+        println!(
+            "Can't reach the coordinator, so this is the copy of your library kept on this \
+             device (up to date as of {as_of}). Whether your other devices are on can't be \
+             checked from here.\n"
+        );
+    } else {
+        println!(
+            "Can't reach the coordinator, so using the copy of your library kept on this device \
+             (up to date as of {as_of})."
+        );
+    }
+    Ok((kept.copy.library, this_device))
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -446,13 +531,24 @@ fn plural(n: usize, word: &str) -> String {
 /// Show a folder's contents (or, with `recursive`, every file below it).
 pub async fn list(home: &Home, path: Option<String>, recursive: bool) -> anyhow::Result<()> {
     let config = home.load()?;
-    let lib = library(&user_client(&config)?).await?;
+    let (lib, this_device) = match library(&client_for_reading(home, &config)?).await {
+        Ok(lib) => (lib, None),
+        Err(e) if unreachable(&e) => {
+            let (lib, this_device) = library_copy(home, &config, e, true)?;
+            (lib, Some(this_device))
+        }
+        Err(e) => return Err(e),
+    };
+    let source = match &this_device {
+        Some(id) => Source::Copy(id),
+        None => Source::Live,
+    };
     let path = path.unwrap_or_default();
     let folder_id = match find(&lib, &path)? {
         Entry::File(f) => {
             print_table(
                 &["NAME", "SIZE", "STORED ON", "STATUS", "ID"],
-                &[file_row(lib.file_path(f), f)],
+                &[file_row(lib.file_path(f), f, source)],
             );
             return Ok(());
         }
@@ -476,7 +572,7 @@ pub async fn list(home: &Home, path: Option<String>, recursive: bool) -> anyhow:
                     .strip_prefix(&format!("{base}/"))
                     .unwrap_or(&full)
                     .to_string();
-                file_row(rel, f)
+                file_row(rel, f, source)
             })
             .collect();
         print_table(&headers, &rows);
@@ -509,7 +605,7 @@ pub async fn list(home: &Home, path: Option<String>, recursive: bool) -> anyhow:
             ]
         })
         .collect();
-    rows.extend(files.iter().map(|f| file_row(f.name.clone(), f)));
+    rows.extend(files.iter().map(|f| file_row(f.name.clone(), f, source)));
     print_table(&headers, &rows);
     let total: u64 = files.iter().map(|f| f.size).sum();
     println!(
@@ -798,9 +894,52 @@ pub fn partial_download_path(out: &Path, file: &FileInfo) -> PathBuf {
 /// continues too.
 pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Result<()> {
     let config = home.load()?;
-    let api = user_client(&config)?;
-    let lib = library(&api).await?;
+    let api = client_for_reading(home, &config)?;
+    let lib = match library(&api).await {
+        Ok(lib) => lib,
+        Err(e) if unreachable(&e) => return get_from_copy(home, &config, &query, out, e).await,
+        Err(e) => return Err(e),
+    };
     let file = find_file(&lib, &query)?;
+    check_downloadable(&lib, file)?;
+    if !file.host_online {
+        bail!(
+            "'{}' is unavailable: it is stored on '{}', which is offline (last seen {}). It will be available again when that device reconnects.",
+            file.name,
+            file.host_device_name,
+            human_ago(file.host_last_seen, now_secs())
+        );
+    }
+    let out = output_path(out, file);
+    // Written to a side file, checked against the hash, and only then put in place.
+    let part = partial_download_path(&out, file);
+    let endpoint = transport::client_endpoint(&config.network).await?;
+    let started = Instant::now();
+    let result = download_with_retries(Via::Coordinator(&api), &endpoint, file, &part).await;
+    endpoint.close().await;
+    let resumed = result?;
+    tokio::fs::rename(&part, &out).await?;
+    println!(
+        "Saved {} (original, verified, {}{}).",
+        out.display(),
+        rate(file.size - resumed.min(file.size), started),
+        continued_from(resumed)
+    );
+    Ok(())
+}
+
+/// Where to save `file`: `out` (or into it, if it's a folder), else its name here.
+fn output_path(out: Option<PathBuf>, file: &FileInfo) -> PathBuf {
+    let out = out.unwrap_or_else(|| PathBuf::from(&file.name));
+    if out.is_dir() {
+        out.join(&file.name)
+    } else {
+        out
+    }
+}
+
+/// Refuse files that can't be downloaded whatever their device's state.
+fn check_downloadable(lib: &Library, file: &FileInfo) -> anyhow::Result<()> {
     match file.state {
         FileState::Pending => bail!("'{}' is still uploading", lib.file_path(file)),
         FileState::Lost => bail!(
@@ -815,21 +954,76 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
         ),
         FileState::Available | FileState::Deleting => {}
     }
-    if !file.host_online {
-        bail!(
-            "'{}' is unavailable: it is stored on '{}', which is offline (last seen {}). It will be available again when that device reconnects.",
-            file.name,
-            file.host_device_name,
-            human_ago(file.host_last_seen, now_secs())
-        );
-    }
-    let out = out.unwrap_or_else(|| PathBuf::from(&file.name));
-    let out = if out.is_dir() { out.join(&file.name) } else { out };
-    // Written to a side file, checked against the hash, and only then put in place.
+    Ok(())
+}
+
+/// [`get`] while the coordinator can't be reached (`why`): find the file in
+/// this device's copy of the library, then read it from this device's own
+/// storage, or from the device that stores it with a pass from this device.
+async fn get_from_copy(
+    home: &Home,
+    config: &Config,
+    query: &str,
+    out: Option<PathBuf>,
+    why: anyhow::Error,
+) -> anyhow::Result<()> {
+    let (lib, this_device) = library_copy(home, config, why, false)?;
+    let device = config.device.as_ref().expect("checked by library_copy");
+    let file = find_file(&lib, query)?;
+    check_downloadable(&lib, file)?;
+    let out = output_path(out, file);
     let part = partial_download_path(&out, file);
-    let endpoint = transport::client_endpoint(&config.network).await?;
     let started = Instant::now();
-    let result = download_with_retries(&api, &endpoint, file, &part).await;
+    if file.host_device_id == this_device {
+        copy_stored(&home.blobs().join(&file.id), &part, file).await?;
+        tokio::fs::rename(&part, &out).await?;
+        println!(
+            "Saved {} (original, verified, from this device's own storage).",
+            out.display()
+        );
+        return Ok(());
+    }
+    let peers = copies::read_peers(home).context("this device has no list of your devices yet")?;
+    let host = peers
+        .copy
+        .devices
+        .iter()
+        .find(|d| d.id == file.host_device_id && d.node_id.is_some())
+        .with_context(|| {
+            format!(
+                "'{}' is stored on '{}', which this device doesn't know how to reach",
+                file.name, file.host_device_name
+            )
+        })?;
+    let key = transport::device_key(device)?;
+    let endpoint = transport::client_endpoint(&config.network).await?;
+    // Whether the device is on can't be asked: find out by trying, once,
+    // rather than retrying a device that's off for minutes.
+    let node_id = host.node_id.as_deref().unwrap_or_default();
+    let reached = tokio::time::timeout(
+        DEVICE_PATIENCE,
+        transport::connect(&endpoint, node_id, &host.node_addr),
+    )
+    .await
+    .unwrap_or_else(|_| Err(TransferError::Interrupted("it didn't answer".into())));
+    match reached {
+        Ok(conn) => conn.close(0u32.into(), b"done"),
+        Err(e) => {
+            endpoint.close().await;
+            let why = match e {
+                TransferError::Interrupted(why) => why,
+                other => other.to_string(),
+            };
+            bail!(
+                "'{}' is stored on '{}', which can't be reached right now ({why}). It may be off or \
+             asleep; try again once it's on",
+                file.name,
+                host.name
+            );
+        }
+    }
+    let pass = ReadPass::issue(&key, endpoint.id(), now_secs());
+    let result = download_with_retries(Via::Pass(host, pass), &endpoint, file, &part).await;
     endpoint.close().await;
     let resumed = result?;
     tokio::fs::rename(&part, &out).await?;
@@ -842,9 +1036,64 @@ pub async fn get(home: &Home, query: String, out: Option<PathBuf>) -> anyhow::Re
     Ok(())
 }
 
+/// How long to wait for a device whose presence can't be checked first.
+const DEVICE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Copy a file this device stores into `part`, checking it on the way.
+async fn copy_stored(stored: &Path, part: &Path, file: &FileInfo) -> anyhow::Result<()> {
+    let mut from = match tokio::fs::File::open(stored).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+            "'{}' should be on this device, but isn't in its storage (it may have just been moved \
+             or deleted)",
+            file.name
+        ),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", stored.display())),
+    };
+    let result = async {
+        let mut to = tokio::fs::File::create(part)
+            .await
+            .with_context(|| format!("can't write {}", part.display()))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = from.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            tokio::io::AsyncWriteExt::write_all(&mut to, &buf[..n]).await?;
+            size += n as u64;
+        }
+        tokio::io::AsyncWriteExt::flush(&mut to).await?;
+        to.sync_all().await?;
+        if size != file.size || hasher.finalize().to_hex().as_str() != file.blake3 {
+            bail!(
+                "the copy of '{}' stored on this device doesn't match the file: it's damaged",
+                file.name
+            );
+        }
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(part).await;
+    }
+    result
+}
+
+/// How a download gets permission and finds the storing device.
+enum Via<'a> {
+    /// A ticket from the coordinator (which also says where the device is).
+    Coordinator(&'a Coordinator),
+    /// This device's pass, at the address in its copy of the devices.
+    Pass(&'a PeerDevice, ReadPass),
+}
+
 /// Fetch `file` into `part`. Returns how much of it was there from earlier.
 async fn download_with_retries(
-    api: &Coordinator,
+    via: Via<'_>,
     endpoint: &iroh::Endpoint,
     file: &FileInfo,
     part: &Path,
@@ -852,39 +1101,49 @@ async fn download_with_retries(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let ticket: anyhow::Result<TransferTicket> = api
-            .post(
-                &format!("/api/files/{}/download", file.id),
-                &CreateDownloadRequest {
-                    client_node_id: endpoint.id().to_string(),
-                },
-            )
-            .await;
-        let ticket = match ticket {
-            Ok(t) => t,
-            Err(e) => {
-                // The file is gone, so what arrived of it is of no use.
-                if api::failure_status(&e) == Some(404) {
-                    let _ = tokio::fs::remove_file(part).await;
+        let (node_id, node_addr, grant, device_name) = match &via {
+            Via::Coordinator(api) => {
+                let ticket: anyhow::Result<TransferTicket> = api
+                    .post(
+                        &format!("/api/files/{}/download", file.id),
+                        &CreateDownloadRequest {
+                            client_node_id: endpoint.id().to_string(),
+                        },
+                    )
+                    .await;
+                match ticket {
+                    Ok(t) => (t.node_id, t.node_addr, Grant::Ticket(t.ticket), t.device_name),
+                    Err(e) => {
+                        // The file is gone, so what arrived of it is of no use.
+                        if api::failure_status(&e) == Some(404) {
+                            let _ = tokio::fs::remove_file(part).await;
+                        }
+                        return Err(e);
+                    }
                 }
-                return Err(e);
             }
+            Via::Pass(host, pass) => (
+                host.node_id.clone().unwrap_or_default(),
+                host.node_addr.clone(),
+                Grant::Pass(pass.clone()),
+                host.name.clone(),
+            ),
         };
         if attempt == 1 {
             println!(
                 "Downloading {} ({}) from '{}'...",
                 file.name,
                 human_bytes(file.size),
-                ticket.device_name
+                device_name
             );
         }
         let had = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
         let fetched = transport::download(
             endpoint,
-            &ticket.node_id,
-            &ticket.node_addr,
-            &ticket.file_id,
-            &ticket.ticket,
+            &node_id,
+            &node_addr,
+            &file.id,
+            grant,
             part,
             file.size,
             &file.blake3,
@@ -909,11 +1168,11 @@ async fn download_with_retries(
             // Keep what arrived for the next run.
             TransferError::Interrupted(_) => bail!(
                 "couldn't download from '{}': {e}. Run the same command again to continue where it stopped",
-                ticket.device_name
+                device_name
             ),
             TransferError::Refused { .. } | TransferError::Corrupt(_) => {
                 let _ = tokio::fs::remove_file(part).await;
-                bail!("couldn't download from '{}': {e}", ticket.device_name)
+                bail!("couldn't download from '{}': {e}", device_name)
             }
         }
     }

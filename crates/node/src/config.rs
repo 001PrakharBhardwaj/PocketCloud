@@ -71,6 +71,10 @@ impl Home {
     pub fn previews(&self) -> PathBuf {
         self.root.join("previews")
     }
+    /// This device's copies of its account's library and devices (see [`crate::copies`]).
+    pub fn library_copies(&self) -> PathBuf {
+        self.root.join("library")
+    }
     /// Stored files the library didn't expect on this device, set aside for a
     /// while before they are deleted.
     pub fn orphaned(&self) -> PathBuf {

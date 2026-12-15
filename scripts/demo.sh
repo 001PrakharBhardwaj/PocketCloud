@@ -211,4 +211,17 @@ echo "$ids" | sed 's/^/   /'
 [ "$(echo "$ids" | sort -u | wc -l)" = 3 ] && pass "each one different" || fail "each one different"
 echo "   (tickets, forged tickets and path tricks are checked in crates/tests/tests/basics.rs)"
 
+step "The coordinator stops: devices still show the library and read files from each other"
+kill -TERM "$COORD_PID"; wait "$COORD_PID" 2>/dev/null || true; COORD_PID=
+# The phone's node notices when its heartbeat gets no answer (after the usual wait to connect).
+eventually 'grep -q "\"reachable\":false" "$DEMO/android/library/contact.json" 2>/dev/null' 400 \
+  && pass "the phone noticed the coordinator is gone" || fail "the phone didn't notice"
+pc android ls -r
+pc android get Documents/note.txt -o "$DEMO/files/note-offline.txt"
+cmp "$DEMO/files/note.txt" "$DEMO/files/note-offline.txt" \
+  && pass "the phone read the note straight from the laptop, vouching for itself with its own key" || fail "note"
+pc android get Documents/report.pdf -o "$DEMO/files/report-offline.pdf"
+cmp "$DEMO/files/report.pdf" "$DEMO/files/report-offline.pdf" \
+  && pass "and the report from its own storage" || fail "report"
+
 printf '\n\033[1;32mAll checks passed.\033[0m Logs and data are in %s\n' "$DEMO"

@@ -151,9 +151,11 @@ laptop, checks it, and only then deletes the phone's copy.
 
 ## What to expect, honestly
 
-- The cloud needs the laptop's coordinator running. While the laptop is off or asleep,
-  the phone can't list or fetch files. Phase 3 adds a local copy of the library and reads
-  between devices without the coordinator.
+- Changes need the laptop's coordinator running. While the laptop is off or asleep, the
+  phone still lists your library (`./pocketcloud ls` shows the copy it keeps while `serve`
+  runs, and says how recent it is) and opens the files it stores itself
+  (`./pocketcloud get`). Files on the laptop come back when the laptop does. The first
+  command after the laptop goes away can wait about 15 seconds before it uses the copy.
 - If the laptop sleeps, the coordinator pauses with it. For testing, set the laptop to
   stay awake while plugged in.
 - While `serve` runs, the phone keeps backups of the laptop's coordinator (the newest

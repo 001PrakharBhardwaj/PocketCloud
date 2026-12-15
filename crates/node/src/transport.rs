@@ -21,6 +21,11 @@
 //! resume: an upload continues from what the storage device already has, and a
 //! download from what the requester already has. The whole file is still
 //! verified against its BLAKE3 hash at the end.
+//!
+//! A download or preview needs a ticket from the coordinator, or, for when the
+//! coordinator can't be reached, a [`ReadPass`]: one of the account's devices
+//! vouches, with a signature by its own key, for the endpoint that connects.
+//! The storage device checks it against its copy of the account's devices.
 
 use crate::config::{DeviceConfig, NetworkSettings};
 use anyhow::Context;
@@ -73,10 +78,143 @@ impl RequestKind {
 pub struct TransferRequest {
     pub kind: RequestKind,
     pub file_id: String,
+    /// From the coordinator. Empty when `pass` is used instead.
     pub ticket: String,
     /// Download: how many bytes the requester already has.
     #[serde(default)]
     pub offset: u64,
+    /// Download and preview without the coordinator: see [`ReadPass`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<ReadPass>,
+}
+
+impl TransferRequest {
+    pub fn new(kind: RequestKind, file_id: &str, grant: &Grant, offset: u64) -> Self {
+        let (ticket, pass) = match grant {
+            Grant::Ticket(t) => (t.clone(), None),
+            Grant::Pass(p) => (String::new(), Some(p.clone())),
+        };
+        Self {
+            kind,
+            file_id: file_id.to_string(),
+            ticket,
+            offset,
+            pass,
+        }
+    }
+}
+
+/// What lets a transfer happen.
+#[derive(Debug, Clone)]
+pub enum Grant {
+    /// A ticket from the coordinator.
+    Ticket(String),
+    /// A pass from one of the account's devices (downloads and previews only).
+    Pass(ReadPass),
+}
+
+impl From<&str> for Grant {
+    fn from(ticket: &str) -> Self {
+        Grant::Ticket(ticket.to_string())
+    }
+}
+
+impl From<&String> for Grant {
+    fn from(ticket: &String) -> Self {
+        Grant::Ticket(ticket.clone())
+    }
+}
+
+impl From<ReadPass> for Grant {
+    fn from(pass: ReadPass) -> Self {
+        Grant::Pass(pass)
+    }
+}
+
+/// Permission to read files and previews from the account's storage devices
+/// without asking the coordinator: a device of the account (`device`) vouches,
+/// with its own key, for the endpoint `holder`, until `expires_at`.
+///
+/// It only works over a connection from `holder` (whose identity the
+/// connection proves), so a pass that leaks is of no use to anyone else. A
+/// storage device accepts it if `device` is in its copy of the account's
+/// devices: a device removed from the cloud drops out of that copy, and its
+/// passes stop working, as soon as the storage devices hear of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadPass {
+    /// The network identity of the device that gives the pass.
+    pub device: String,
+    /// The network identity of the endpoint that may use it.
+    pub holder: String,
+    /// Unix seconds.
+    pub expires_at: i64,
+    /// `device`'s Ed25519 signature of the above (hex).
+    pub signature: String,
+}
+
+/// Passes last a day: the holder is a short-lived endpoint, and a generous
+/// lifetime keeps clocks that are a little off from mattering.
+pub const READ_PASS_SECS: i64 = 24 * 3600;
+/// Passes that claim to last longer than this are refused.
+const READ_PASS_MAX_SECS: i64 = 7 * 24 * 3600;
+
+impl ReadPass {
+    /// A pass from the device whose key is `key`, for the endpoint `holder`.
+    pub fn issue(key: &SecretKey, holder: EndpointId, now: i64) -> Self {
+        let device = key.public().to_string();
+        let holder = holder.to_string();
+        let expires_at = now + READ_PASS_SECS;
+        let signature = key.sign(&Self::message(&device, &holder, expires_at));
+        Self {
+            device,
+            holder,
+            expires_at,
+            signature: to_hex(&signature.to_bytes()),
+        }
+    }
+
+    fn message(device: &str, holder: &str, expires_at: i64) -> Vec<u8> {
+        format!("pocketcloud read pass v1\n{device}\n{holder}\n{expires_at}").into_bytes()
+    }
+
+    /// Check that the pass is genuine, current, and meant for `peer` (the
+    /// verified identity of whoever presents it). Says why not, for the requester.
+    pub fn check(&self, peer: &str, now: i64) -> Result<(), String> {
+        if self.holder != peer {
+            return Err("this pass was given to someone else".into());
+        }
+        if self.expires_at <= now {
+            return Err("this pass has expired (is this device's clock right?)".into());
+        }
+        if self.expires_at > now + READ_PASS_MAX_SECS {
+            return Err("this pass claims to last too long (is the other device's clock right?)".into());
+        }
+        let key =
+            iroh::PublicKey::from_str(&self.device).map_err(|_| "this pass names no device".to_string())?;
+        let signature = from_hex(&self.signature)
+            .and_then(|b| <[u8; 64]>::try_from(b).ok())
+            .map(|b| iroh::Signature::from_bytes(&b))
+            .ok_or_else(|| "this pass has no valid signature".to_string())?;
+        key.verify(
+            &Self::message(&self.device, &self.holder, self.expires_at),
+            &signature,
+        )
+        .map_err(|_| "this pass's signature isn't genuine".to_string())
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// The storage device's answer. `status` follows HTTP: 200 is success, 4xx
@@ -303,12 +441,12 @@ pub async fn upload(
     let conn = connect(endpoint, &ticket.node_id, &ticket.node_addr).await?;
     let result = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
-        let request = TransferRequest {
-            kind: RequestKind::Upload,
-            file_id: ticket.file_id.clone(),
-            ticket: ticket.ticket.clone(),
-            offset: 0,
-        };
+        let request = TransferRequest::new(
+            RequestKind::Upload,
+            &ticket.file_id,
+            &Grant::Ticket(ticket.ticket.clone()),
+            0,
+        );
         write_message(&mut send, &request).await.map_err(interrupted)?;
         let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
         if reply.status != 200 {
@@ -385,18 +523,13 @@ pub async fn open_download(
     node_id: &str,
     node_addr: &str,
     file_id: &str,
-    ticket: &str,
+    grant: impl Into<Grant>,
     offset: u64,
 ) -> Result<IncomingFile, TransferError> {
+    let request = TransferRequest::new(RequestKind::Download, file_id, &grant.into(), offset);
     let conn = connect(endpoint, node_id, node_addr).await?;
     let opened = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
-        let request = TransferRequest {
-            kind: RequestKind::Download,
-            file_id: file_id.to_string(),
-            ticket: ticket.to_string(),
-            offset,
-        };
         write_message(&mut send, &request).await.map_err(interrupted)?;
         send.finish().map_err(interrupted)?;
         let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
@@ -424,7 +557,7 @@ pub async fn download(
     node_id: &str,
     node_addr: &str,
     file_id: &str,
-    ticket: &str,
+    grant: impl Into<Grant>,
     part: &Path,
     size: u64,
     blake3: &str,
@@ -440,7 +573,7 @@ pub async fn download(
         have = 0;
     }
     let resumed_from = have;
-    let mut incoming = open_download(endpoint, node_id, node_addr, file_id, ticket, have).await?;
+    let mut incoming = open_download(endpoint, node_id, node_addr, file_id, grant, have).await?;
     let result = async {
         if incoming.size != size {
             return Err(TransferError::Refused {
@@ -491,15 +624,15 @@ pub async fn download(
 }
 
 /// Fetch the preview of `file_id` over `conn` (a connection to the device
-/// that stores it). A 404 refusal means the file has no preview.
-pub async fn fetch_preview(conn: &Connection, file_id: &str, ticket: &str) -> Result<Vec<u8>, TransferError> {
+/// that stores it). A [`crate::node::PREVIEW_NONE_STATUS`] refusal means the
+/// file has no preview.
+pub async fn fetch_preview(
+    conn: &Connection,
+    file_id: &str,
+    grant: impl Into<Grant>,
+) -> Result<Vec<u8>, TransferError> {
+    let request = TransferRequest::new(RequestKind::Preview, file_id, &grant.into(), 0);
     let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
-    let request = TransferRequest {
-        kind: RequestKind::Preview,
-        file_id: file_id.to_string(),
-        ticket: ticket.to_string(),
-        offset: 0,
-    };
     write_message(&mut send, &request).await.map_err(interrupted)?;
     send.finish().map_err(interrupted)?;
     let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
@@ -542,4 +675,48 @@ pub async fn probe(
     .await;
     conn.close(0u32.into(), b"done");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trips_and_rejects_junk() {
+        let bytes = [0u8, 1, 0xab, 0xff];
+        assert_eq!(to_hex(&bytes), "0001abff");
+        assert_eq!(from_hex("0001abff"), Some(bytes.to_vec()));
+        assert_eq!(from_hex("0001ABFF"), Some(bytes.to_vec()));
+        assert_eq!(from_hex(""), Some(vec![]));
+        for junk in ["0", "0g", "zz", "é0", "0é", " 0"] {
+            assert_eq!(from_hex(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn passes_are_bound_to_their_holder_and_time() {
+        let device = SecretKey::generate();
+        let holder = SecretKey::generate().public();
+        let now = 1_000_000;
+        let pass = ReadPass::issue(&device, holder, now);
+        let peer = holder.to_string();
+        assert_eq!(pass.check(&peer, now), Ok(()));
+        assert_eq!(pass.check(&peer, now + READ_PASS_SECS - 1), Ok(()));
+        assert!(pass.check(&peer, now + READ_PASS_SECS).is_err(), "expired");
+        assert!(pass
+            .check(&SecretKey::generate().public().to_string(), now)
+            .is_err());
+        // A clock far behind sees a pass lasting too long.
+        assert!(pass.check(&peer, now - READ_PASS_MAX_SECS).is_err());
+        // Any change to what was signed breaks the signature.
+        let mut changed = pass.clone();
+        changed.expires_at -= 1;
+        assert!(changed.check(&peer, now).is_err());
+        let mut changed = pass.clone();
+        changed.device = SecretKey::generate().public().to_string();
+        assert!(changed.check(&peer, now).is_err());
+        let mut changed = pass;
+        changed.device = "not a key".into();
+        assert!(changed.check(&peer, now).is_err());
+    }
 }

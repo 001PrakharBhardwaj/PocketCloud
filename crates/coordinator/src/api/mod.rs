@@ -5,6 +5,7 @@
 //! to another. File bytes travel directly between devices and never pass here.
 
 mod accounts;
+mod copies;
 mod devices;
 mod files;
 mod folders;
@@ -54,6 +55,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/devices/offline", post(devices::go_offline))
         .route("/api/backup", get(devices::get_backup))
+        .route("/api/devices/library-copy", get(copies::library_copy))
+        .route("/api/devices/peers", get(copies::peers_copy))
         .route("/api/ops/ack", post(devices::ack_ops))
         .route("/api/files", get(files::list_files))
         .route("/api/library", get(folders::get_library))

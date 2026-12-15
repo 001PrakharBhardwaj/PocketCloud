@@ -36,6 +36,8 @@ const RESTLESS_COLUMNS: &[(&str, &str)] = &[
     ("devices", "signed_off"),
     ("devices", "node_addr"),
     ("files", "touched_at"),
+    // Changes with every new device address (see migration 0009).
+    ("library_revisions", "peers"),
     ("relocations", "touched_at"),
     ("sessions", "last_used_at"),
 ];

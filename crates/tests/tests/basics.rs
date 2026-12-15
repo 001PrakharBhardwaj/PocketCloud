@@ -2,7 +2,7 @@
 //! capacity limits, offline devices and ticket checks.
 
 use pocketcloud::commands;
-use pocketcloud::transport::{self, RequestKind, TransferRequest};
+use pocketcloud::transport::{self, Grant, RequestKind, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 
@@ -227,11 +227,8 @@ async fn devices_refuse_transfers_without_valid_tickets() {
         )
         .await
         .unwrap();
-    let ask = |kind: RequestKind, file_id: &str, ticket: &str| TransferRequest {
-        kind,
-        file_id: file_id.into(),
-        ticket: ticket.into(),
-        offset: 0,
+    let ask = |kind: RequestKind, file_id: &str, ticket: &str| {
+        TransferRequest::new(kind, file_id, &Grant::Ticket(ticket.into()), 0)
     };
     let probe = |ep: iroh::Endpoint, req: TransferRequest| {
         let (node_id, node_addr) = (ticket.node_id.clone(), ticket.node_addr.clone());

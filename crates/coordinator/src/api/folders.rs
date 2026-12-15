@@ -126,7 +126,7 @@ pub(crate) async fn ensure_name_free(
     )))
 }
 
-async fn all_folders(conn: &mut SqliteConnection, user_id: &str) -> AppResult<Vec<FolderInfo>> {
+pub(crate) async fn all_folders(conn: &mut SqliteConnection, user_id: &str) -> AppResult<Vec<FolderInfo>> {
     let rows: Vec<FolderRow> = sqlx::query_as(
         "SELECT id, parent_id, name, created_at FROM folders WHERE user_id = ? ORDER BY name, id",
     )

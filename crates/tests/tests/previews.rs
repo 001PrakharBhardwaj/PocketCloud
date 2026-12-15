@@ -5,7 +5,7 @@
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use pocketcloud::api::Coordinator;
 use pocketcloud::commands;
-use pocketcloud::transport::{self, RequestKind, TransferError, TransferRequest};
+use pocketcloud::transport::{self, Grant, RequestKind, TransferError, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 use reqwest::header::CONTENT_TYPE;
@@ -297,12 +297,12 @@ async fn previews_need_a_ticket_for_that_device_and_that_requester() {
     assert!(preview_ticket(&other, &phone_id, &me).await.is_err());
 
     // A preview ticket isn't a download ticket.
-    let request = TransferRequest {
-        kind: RequestKind::Download,
-        file_id: on_phone.id.clone(),
-        ticket: ticket.ticket.clone(),
-        offset: 0,
-    };
+    let request = TransferRequest::new(
+        RequestKind::Download,
+        &on_phone.id,
+        &Grant::Ticket(ticket.ticket.clone()),
+        0,
+    );
     let reply = transport::probe(&me, &ticket.node_id, &ticket.node_addr, &request)
         .await
         .unwrap();

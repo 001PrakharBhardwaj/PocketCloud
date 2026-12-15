@@ -35,6 +35,8 @@ pub struct Coordinator {
     token: Option<String>,
     /// How requests introduce themselves (the sessions list shows it).
     agent: Option<String>,
+    /// How long to wait to reach the coordinator.
+    patience: Duration,
     link: Link,
 }
 
@@ -73,7 +75,17 @@ impl Coordinator {
             server: describe_server(server),
             token,
             agent: None,
+            patience: CONNECT_TIMEOUT,
             link,
+        }
+    }
+
+    /// The same, giving up sooner if the coordinator can't be reached (for
+    /// when it was unreachable a moment ago, and there's something else to do).
+    pub fn with_patience(&self, patience: Duration) -> Self {
+        Self {
+            patience,
+            ..self.clone()
         }
     }
 
@@ -159,7 +171,13 @@ impl Coordinator {
                 if let Some(body) = body {
                     req = req.header(CONTENT_TYPE, "application/json").body(body);
                 }
-                let resp = req.send().await?;
+                let resp = if self.patience < CONNECT_TIMEOUT {
+                    tokio::time::timeout(self.patience, req.send())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("it didn't answer"))??
+                } else {
+                    req.send().await?
+                };
                 let status = resp.status().as_u16();
                 let body = resp.bytes().await?;
                 Ok(Reply { status, body })
@@ -172,6 +190,7 @@ impl Coordinator {
                     self.token.as_deref(),
                     self.agent.clone().unwrap_or_else(user_agent),
                     body,
+                    self.patience,
                 ),
             )
             .await
@@ -228,7 +247,7 @@ impl IrohLink {
     }
 
     /// The open connection, or a new one.
-    async fn connection(&self, fresh: bool) -> anyhow::Result<Connection> {
+    async fn connection(&self, fresh: bool, patience: Duration) -> anyhow::Result<Connection> {
         let endpoint = self
             .endpoint
             .get_or_try_init(|| pocketcloud_net::coordinator_client(&self.addr))
@@ -240,7 +259,7 @@ impl IrohLink {
             }
         }
         let conn = tokio::time::timeout(
-            CONNECT_TIMEOUT,
+            patience,
             endpoint.connect(self.addr.clone(), pocketcloud_net::API_ALPN),
         )
         .await
@@ -258,12 +277,13 @@ impl IrohLink {
         token: Option<&str>,
         agent: String,
         body: Option<Vec<u8>>,
+        patience: Duration,
     ) -> anyhow::Result<Reply> {
         // A connection that broke while idle is only noticed when used: then
         // nothing was sent yet, so a new connection can safely be tried.
-        let (send, recv) = match self.connection(false).await?.open_bi().await {
+        let (send, recv) = match self.connection(false, patience).await?.open_bi().await {
             Ok(streams) => streams,
-            Err(_) => self.connection(true).await?.open_bi().await?,
+            Err(_) => self.connection(true, patience).await?.open_bi().await?,
         };
         let io = TokioIo::new(tokio::io::join(recv, send));
         let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;

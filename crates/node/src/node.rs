@@ -4,12 +4,18 @@
 //! Devices talk to each other over iroh (encrypted QUIC with NAT traversal),
 //! see [`crate::transport`]. Every transfer carries a ticket from the
 //! coordinator, which the node checks (together with the verified identity of
-//! the device presenting it) before moving any bytes.
+//! the device presenting it) before moving any bytes. Downloads and previews
+//! may instead carry a [`ReadPass`] from one of the account's devices, checked
+//! against this device's copies of the account's devices and library
+//! ([`crate::copies`]), so they work while the coordinator is off.
 
 use crate::api::failure_status;
 use crate::api::Coordinator;
 use crate::config::{Config, Home};
-use crate::transport::{self, RequestKind, TransferError, TransferReply, TransferRequest, BLOBS_ALPN};
+use crate::copies::{self, Kept};
+use crate::transport::{
+    self, ReadPass, RequestKind, TransferError, TransferReply, TransferRequest, BLOBS_ALPN,
+};
 use anyhow::Context;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::Endpoint;
@@ -26,6 +32,9 @@ use tokio::sync::Notify;
 
 struct NodeState {
     coordinator: Coordinator,
+    /// This device's id in the cloud.
+    device_id: String,
+    home: Home,
     /// This device's network endpoint (its identity), for serving and fetching.
     endpoint: Endpoint,
     /// Held while the set of stored files changes (a file arriving, being
@@ -63,6 +72,41 @@ struct NodeState {
     fetching_backup: AtomicBool,
     /// Held while a heartbeat is under way, so stopping can wait for it.
     beating: tokio::sync::Mutex<()>,
+    /// What this device knows of its account without asking the coordinator:
+    /// the revisions of its copies, its devices, and the files stored here.
+    known: std::sync::RwLock<Known>,
+    /// Set while a copy is being fetched.
+    fetching_library: AtomicBool,
+    fetching_peers: AtomicBool,
+}
+
+/// From this device's copies of the library and the account's devices.
+#[derive(Default)]
+struct Known {
+    library_revision: Option<String>,
+    peers_revision: Option<String>,
+    /// The account's devices' network identities.
+    devices: HashSet<String>,
+    /// Files stored on this device and available, by id: (size, BLAKE3).
+    files_here: HashMap<String, (u64, String)>,
+}
+
+impl Known {
+    fn take_library(&mut self, copy: &LibraryCopy, device_id: &str) {
+        self.library_revision = Some(copy.revision.clone());
+        self.files_here = copy
+            .library
+            .files
+            .iter()
+            .filter(|f| f.host_device_id == device_id && f.state == FileState::Available)
+            .map(|f| (f.id.clone(), (f.size, f.blake3.clone())))
+            .collect();
+    }
+
+    fn take_peers(&mut self, copy: &PeersCopy) {
+        self.peers_revision = Some(copy.revision.clone());
+        self.devices = copy.devices.iter().filter_map(|d| d.node_id.clone()).collect();
+    }
 }
 
 /// A refusal sent back to the requesting device: an HTTP-style status and a message.
@@ -153,8 +197,17 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
     let endpoint = transport::bind(&config.network, key, vec![BLOBS_ALPN.to_vec()]).await?;
     let coordinator = Coordinator::new(&config.server, Some(device.token.clone()));
     let (preview_queue, previews_wanted) = tokio::sync::mpsc::unbounded_channel();
+    let mut known = Known::default();
+    if let Some(kept) = copies::read_library(&home) {
+        known.take_library(&kept.copy, &device.id);
+    }
+    if let Some(kept) = copies::read_peers(&home) {
+        known.take_peers(&kept.copy);
+    }
     let state = Arc::new(NodeState {
         coordinator,
+        device_id: device.id.clone(),
+        home: home.clone(),
         endpoint: endpoint.clone(),
         storage: tokio::sync::Mutex::new(()),
         fetching: std::sync::Mutex::new(HashSet::new()),
@@ -174,6 +227,9 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         backups: home.backups(),
         fetching_backup: AtomicBool::new(false),
         beating: tokio::sync::Mutex::new(()),
+        known: std::sync::RwLock::new(known),
+        fetching_library: AtomicBool::new(false),
+        fetching_peers: AtomicBool::new(false),
     });
 
     // Partly received files are kept so transfers can resume, but not forever.
@@ -242,6 +298,8 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
 /// stored files aside (never delete them: it may have been removed by mistake).
 fn left_cloud(home: &Home) -> anyhow::Error {
     let mut msg = String::from("this device was removed from your cloud, so it stopped serving files.");
+    // No longer this device's to know: the list of files, and of devices.
+    copies::forget(home);
     if let Ok(mut config) = home.load() {
         config.device = None;
         if let Err(e) = home.save(&config) {
@@ -289,11 +347,18 @@ pub(crate) async fn shutdown_signal() {
 
 async fn heartbeat_loop(state: Arc<NodeState>, interval: Duration) {
     let mut connected = None;
+    let mut contact = ContactNote::new(&state.home);
     loop {
         let beat = {
             let _beating = state.beating.lock().await;
             heartbeat_once(&state).await
         };
+        // Any answer counts, a refusal too: the coordinator is there.
+        let answered = match &beat {
+            Ok(()) => true,
+            Err(e) => failure_status(e).is_some(),
+        };
+        contact.note(answered).await;
         match beat {
             Ok(()) => {
                 if connected != Some(true) {
@@ -315,6 +380,50 @@ async fn heartbeat_loop(state: Arc<NodeState>, interval: Duration) {
             }
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// Keeps [`copies::Contact`] up to date for this device's other programs.
+struct ContactNote {
+    path: PathBuf,
+    written: Option<copies::Contact>,
+    last_answer: Option<i64>,
+}
+
+impl ContactNote {
+    fn new(home: &Home) -> Self {
+        let last_answer = copies::read_contact(home).and_then(|c| c.last_answer);
+        Self {
+            path: copies::contact_path(home),
+            written: None,
+            last_answer,
+        }
+    }
+
+    /// The coordinator answered (`true`), or couldn't be reached.
+    async fn note(&mut self, answered: bool) {
+        let now = now_secs();
+        if answered {
+            self.last_answer = Some(now);
+        }
+        let due = match &self.written {
+            None => true,
+            Some(w) if w.reachable != answered => true,
+            // Renewed while unreachable, so a stale note can be told apart.
+            Some(w) => !answered && now - w.checked_at >= copies::CONTACT_RENEW_SECS,
+        };
+        if !due {
+            return;
+        }
+        let contact = copies::Contact {
+            reachable: answered,
+            last_answer: self.last_answer,
+            checked_at: now,
+        };
+        match copies::store(&self.path, &contact).await {
+            Ok(()) => self.written = Some(contact),
+            Err(e) => tracing::debug!("couldn't note whether the coordinator answers: {e:#}"),
+        }
     }
 }
 
@@ -364,6 +473,68 @@ async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
     if let Some(backup) = resp.backup {
         keep_backup(state, backup);
     }
+    if let Some(revisions) = resp.copies {
+        refresh_copies(state, &revisions);
+    }
+    Ok(())
+}
+
+// ---------- copies of the library and the account's devices ----------
+
+/// Fetch the copies whose revision changed, in the background.
+fn refresh_copies(state: &Arc<NodeState>, current: &CopyRevisions) {
+    let (library_stale, peers_stale) = {
+        let known = state.known.read().unwrap();
+        (
+            known.library_revision.as_deref() != Some(current.library.as_str()),
+            known.peers_revision.as_deref() != Some(current.peers.as_str()),
+        )
+    };
+    if library_stale && !state.fetching_library.swap(true, Ordering::SeqCst) {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = fetch_library(&state).await {
+                tracing::warn!("couldn't update this device's copy of the library: {e:#}");
+            }
+            state.fetching_library.store(false, Ordering::SeqCst);
+        });
+    }
+    if peers_stale && !state.fetching_peers.swap(true, Ordering::SeqCst) {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = fetch_peers(&state).await {
+                tracing::warn!("couldn't update this device's list of your devices: {e:#}");
+            }
+            state.fetching_peers.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+async fn fetch_library(state: &NodeState) -> anyhow::Result<()> {
+    let copy: LibraryCopy = state.coordinator.get("/api/devices/library-copy").await?;
+    let kept = Kept {
+        kept_at: now_secs(),
+        copy,
+    };
+    copies::store(&copies::library_path(&state.home), &kept).await?;
+    state
+        .known
+        .write()
+        .unwrap()
+        .take_library(&kept.copy, &state.device_id);
+    tracing::debug!(revision = %kept.copy.revision, "updated the copy of the library");
+    Ok(())
+}
+
+async fn fetch_peers(state: &NodeState) -> anyhow::Result<()> {
+    let copy: PeersCopy = state.coordinator.get("/api/devices/peers").await?;
+    let kept = Kept {
+        kept_at: now_secs(),
+        copy,
+    };
+    copies::store(&copies::peers_path(&state.home), &kept).await?;
+    state.known.write().unwrap().take_peers(&kept.copy);
+    tracing::debug!(revision = %kept.copy.revision, "updated the list of devices");
     Ok(())
 }
 
@@ -831,6 +1002,10 @@ async fn serve_stream(state: &NodeState, peer: &str, mut send: SendStream, mut r
         }
     };
     let result = match request.kind {
+        RequestKind::Upload if request.pass.is_some() => Err(NodeError(
+            403,
+            "a pass only lets you read files; storing one needs the coordinator".into(),
+        )),
         RequestKind::Upload => receive_file(state, peer, &request, &mut send, &mut recv).await,
         RequestKind::Download => send_file(state, peer, &request, &mut send).await,
         RequestKind::Preview => send_preview(state, peer, &request, &mut send).await,
@@ -871,6 +1046,37 @@ async fn authorize(
         return Err(NodeError(403, "ticket is not for this transfer".into()));
     }
     Ok(info)
+}
+
+/// Check a read pass presented by `peer` for `file_id`, using what this device
+/// knows of its account. Returns the file's size and BLAKE3 hash.
+fn authorize_pass(
+    state: &NodeState,
+    pass: &ReadPass,
+    peer: &str,
+    file_id: &str,
+) -> NodeResult<(u64, String)> {
+    pass.check(peer, now_secs()).map_err(|m| NodeError(403, m))?;
+    let known = state.known.read().unwrap();
+    if known.peers_revision.is_none() || known.library_revision.is_none() {
+        return Err(NodeError(
+            503,
+            "this device doesn't know your library yet: it needs to reach the coordinator once".into(),
+        ));
+    }
+    if !known.devices.contains(&pass.device) {
+        return Err(NodeError(
+            403,
+            "the device that gave this pass isn't one of your cloud's devices (or was removed from it)"
+                .into(),
+        ));
+    }
+    known.files_here.get(file_id).cloned().ok_or_else(|| {
+        NodeError(
+            404,
+            "this device doesn't have that file to share (as far as its copy of the library says)".into(),
+        )
+    })
 }
 
 /// Accept a file from another device: append to whatever an earlier attempt
@@ -1000,7 +1206,10 @@ async fn send_file(
     send: &mut SendStream,
 ) -> NodeResult<()> {
     let id = checked_id(&request.file_id)?;
-    let info = authorize(state, request, peer, &id).await?;
+    let size = match &request.pass {
+        Some(pass) => authorize_pass(state, pass, peer, &id)?.0,
+        None => authorize(state, request, peer, &id).await?.size,
+    };
     let path = state.blobs.join(&id);
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,
@@ -1010,7 +1219,7 @@ async fn send_file(
         Err(e) => return Err(e.into()),
     };
     let len = file.metadata().await?.len();
-    if len != info.size {
+    if len != size {
         return Err(NodeError(409, "the stored copy has the wrong size".into()));
     }
     if request.offset > len {
@@ -1094,7 +1303,12 @@ async fn send_preview(
     send: &mut SendStream,
 ) -> NodeResult<()> {
     let id = checked_id(&request.file_id)?;
-    authorize_preview(state, request, peer).await?;
+    match &request.pass {
+        Some(pass) => {
+            authorize_pass(state, pass, peer, &id)?;
+        }
+        None => authorize_preview(state, request, peer).await?,
+    }
     let Some(bytes) = preview_of(state, &id).await? else {
         return Err(NodeError(PREVIEW_NONE_STATUS, "this file has no preview".into()));
     };

@@ -482,12 +482,21 @@ pub fn use_local_network(home: &Home) {
 }
 
 /// Poll until `check` returns `Some`, failing the test after 10 seconds.
-pub async fn wait_for<T, F, Fut>(what: &str, mut check: F) -> T
+pub async fn wait_for<T, F, Fut>(what: &str, check: F) -> T
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Option<T>>,
 {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    wait_up_to(Duration::from_secs(10), what, check).await
+}
+
+/// [`wait_for`], failing the test after `patience`.
+pub async fn wait_up_to<T, F, Fut>(patience: Duration, what: &str, mut check: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + patience;
     loop {
         if let Some(v) = check().await {
             return v;

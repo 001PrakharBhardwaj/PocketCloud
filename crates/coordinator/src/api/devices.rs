@@ -356,7 +356,8 @@ pub(crate) async fn heartbeat(
         Some(backups) if is_owner(&st, &device.user_id).await? => backups.latest(),
         _ => None,
     };
-    Ok(Json(HeartbeatResponse { ops, backup }))
+    let copies = Some(super::copies::revisions(&st.pool, &device.user_id).await?);
+    Ok(Json(HeartbeatResponse { ops, backup, copies }))
 }
 
 /// Whether `user_id` is the cloud's owner: the first account created. Only

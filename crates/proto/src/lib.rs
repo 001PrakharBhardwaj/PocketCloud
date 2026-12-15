@@ -145,6 +145,52 @@ pub struct HeartbeatResponse {
     /// of the cloud's owner (fetch it from `/api/backup` if it's new).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupInfo>,
+    /// Which version of the account's library and device list is current. A
+    /// device whose copy has another revision fetches a new one
+    /// (`/api/devices/library-copy`, `/api/devices/peers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<CopyRevisions>,
+}
+
+/// Tokens that change whenever the library or the device list changes. Only
+/// compare them for equality: they are random, not counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyRevisions {
+    pub library: String,
+    pub peers: String,
+}
+
+/// A device's copy of its account's library, kept so it can be browsed while
+/// the coordinator is unreachable.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryCopy {
+    /// [`CopyRevisions::library`] at the moment this was read.
+    pub revision: String,
+    /// Presence in it (`host_online`, `available`, `host_last_seen`) is as of
+    /// when it was taken: it doesn't change the revision.
+    pub library: Library,
+}
+
+/// Another device of the same account, as a device needs to know it to read
+/// files from it (and to let it read) without the coordinator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    /// Its network identity (public key); `None` until it has one.
+    pub node_id: Option<String>,
+    /// Its last known address (see [`HeartbeatRequest::node_addr`]).
+    pub node_addr: String,
+}
+
+/// A device's copy of its account's devices.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeersCopy {
+    /// [`CopyRevisions::peers`] at the moment this was read.
+    pub revision: String,
+    /// Every device of the account, the one asking included (not removed ones).
+    pub devices: Vec<PeerDevice>,
 }
 
 /// A snapshot of the coordinator's database.

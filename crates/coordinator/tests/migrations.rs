@@ -71,6 +71,44 @@ async fn phase0_database_upgrades_with_data_intact() {
     assert_eq!(id.map(|i| i.len()), Some(16));
     assert_eq!((last_used, client.as_str()), (7, ""));
 
+    // Devices' copies of the library: an upgraded account has had no change
+    // yet, and only real changes give it new revisions.
+    let revisions = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT library, peers FROM library_revisions WHERE user_id = 'u1'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(revisions().await, None);
+    let run = |sql: &'static str| async {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    };
+    run("UPDATE devices SET last_seen = 99, disk_free_bytes = 5, signed_off = 1 WHERE id = 'd1'").await;
+    run("UPDATE files SET touched_at = 50").await;
+    assert_eq!(revisions().await, None, "presence and activity aren't changes");
+    run("UPDATE devices SET node_addr = 'somewhere' WHERE id = 'd1'").await;
+    let (library, peers) = revisions().await.expect("a revision");
+    assert_eq!(library, "", "an address is only the devices' business");
+    assert_eq!(peers.len(), 16);
+    run("UPDATE devices SET node_addr = 'somewhere' WHERE id = 'd1'").await;
+    assert_eq!(
+        revisions().await,
+        Some((library.clone(), peers.clone())),
+        "the same address again"
+    );
+    run("UPDATE files SET name = 'b.jpg' WHERE id = 'f1'").await;
+    let (renamed, same_peers) = revisions().await.unwrap();
+    assert_eq!(renamed.len(), 16);
+    assert_eq!(same_peers, peers);
+    run("UPDATE files SET name = 'c.jpg' WHERE id = 'f1'").await;
+    assert_ne!(
+        revisions().await.unwrap().0,
+        renamed,
+        "every change gets a new revision"
+    );
+
     // Device names are unique among active devices only.
     let add = |id: &'static str| {
         sqlx::query(
