@@ -8,6 +8,7 @@
 
 pub mod api;
 mod auth;
+pub mod backup;
 mod error;
 mod limits;
 pub mod remote;
@@ -42,6 +43,8 @@ pub struct Settings {
     pub max_failures_per_ip: usize,
     /// New accounts allowed per source in the window.
     pub max_signups_per_ip: usize,
+    /// How often to check whether the database changed and needs a new backup.
+    pub backup_check: Duration,
 }
 
 impl Default for Settings {
@@ -53,6 +56,7 @@ impl Default for Settings {
             max_failures_per_account: 5,
             max_failures_per_ip: 30,
             max_signups_per_ip: 5,
+            backup_check: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -62,6 +66,8 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub settings: Arc<Settings>,
     pub(crate) limiter: Arc<limits::Limiter>,
+    /// Backups of the database for the owner's devices (off unless enabled).
+    pub backups: Option<Arc<backup::Backups>>,
 }
 
 impl AppState {
@@ -72,7 +78,15 @@ impl AppState {
                 settings.auth_window_secs,
             ))),
             settings: Arc::new(settings),
+            backups: None,
         }
+    }
+
+    /// Take backups of the database (into `dir`, holding the coordinator's
+    /// `key`) and offer them to the owner's devices.
+    pub fn with_backups(mut self, dir: std::path::PathBuf, key: String) -> Self {
+        self.backups = Some(Arc::new(backup::Backups::new(dir, key)));
+        self
     }
 
     /// Whether a device counts as online right now.
@@ -149,6 +163,10 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let janitor = tokio::spawn(api::janitor(state.clone()));
+    let backups = tokio::spawn(backup::keep_backing_up(
+        state.clone(),
+        state.settings.backup_check,
+    ));
     let router = api::router(state);
     let remote = listeners
         .iroh
@@ -174,5 +192,6 @@ pub async fn serve(
         remote.abort();
     }
     janitor.abort();
+    backups.abort();
     result
 }

@@ -38,8 +38,9 @@ rm -rf "$DEMO" && mkdir -p "$DEMO/files"
 
 step "Start the coordinator"
 # Everything runs on this machine, so no relays; any free UDP port.
+# Backups are checked every second here (every 5 minutes normally).
 "$BIN/pocketcloud-coordinator" --db "$DEMO/coordinator.db" --relay none --bind 127.0.0.1:0 \
-  --listen 127.0.0.1:8090 >"$DEMO/coordinator.log" 2>&1 &
+  --listen 127.0.0.1:8090 --backup-check-secs 1 >"$DEMO/coordinator.log" 2>&1 &
 COORD_PID=$!
 for _ in $(seq 50); do curl -sf "$HTTP/health" >/dev/null && break; sleep 0.1; done
 # Devices reach the coordinator by its cloud address: encrypted, and only the
@@ -179,6 +180,20 @@ cmp "$DEMO/files/note.txt" "$DEMO/files/note-copy.txt" && pass "the iPhone's not
 step "Health check: every device checks its disk against the library"
 pc laptop status
 pc laptop status | grep -q "No problems found" && pass "every file is where the cloud expects it" || fail "status reports problems"
+
+step "The coordinator is backed up on the owner's devices"
+touch "$DEMO/before-change"; sleep 1
+pc laptop mkdir Backed-up
+# Backups are only taken after a change, so one newer than the change includes it.
+eventually '[ "$(ls -t "$DEMO"/android/coordinator-backups/*.pcbackup 2>/dev/null | head -1)" -nt "$DEMO/before-change" ]' 150 \
+  && pass "the phone keeps a backup taken after the latest change" || fail "no recent backup on the phone"
+pc android backups
+NEWEST=$(ls -t "$DEMO"/android/coordinator-backups/*.pcbackup | head -1)
+mkdir -p "$DEMO/restored"
+out=$("$BIN/pocketcloud-coordinator" --db "$DEMO/restored/coordinator.db" restore "$NEWEST" 2>&1)
+echo "$out" | head -1 | sed 's/^/   /'
+echo "$out" | grep -q "1 account(s)" && pass "a lost coordinator can be rebuilt from it" || fail "restore"
+cmp -s "$DEMO/coordinator.key" "$DEMO/restored/coordinator.key" && pass "with the same key, so the same cloud address" || fail "key differs"
 
 step "Account security: change the password; devices stay connected, old sign-ins end"
 PC_NEW_PASSWORD="an-even-better-password" pc laptop passwd

@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
             post(inventory::inventory).layer(DefaultBodyLimit::max(64 << 20)),
         )
         .route("/api/devices/offline", post(devices::go_offline))
+        .route("/api/backup", get(devices::get_backup))
         .route("/api/ops/ack", post(devices::ack_ops))
         .route("/api/files", get(files::list_files))
         .route("/api/library", get(folders::get_library))

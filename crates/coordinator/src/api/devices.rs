@@ -352,7 +352,59 @@ pub(crate) async fn heartbeat(
             }
         })
         .collect();
-    Ok(Json(HeartbeatResponse { ops }))
+    let backup = match &st.backups {
+        Some(backups) if is_owner(&st, &device.user_id).await? => backups.latest(),
+        _ => None,
+    };
+    Ok(Json(HeartbeatResponse { ops, backup }))
+}
+
+/// Whether `user_id` is the cloud's owner: the first account created. Only
+/// the owner's devices hold backups of the coordinator's database (which holds
+/// every account's data, as the owner's own machine already does).
+pub(crate) async fn is_owner(st: &AppState, user_id: &str) -> AppResult<bool> {
+    let owner: Option<(String,)> = sqlx::query_as("SELECT id FROM users ORDER BY created_at, rowid LIMIT 1")
+        .fetch_optional(&st.pool)
+        .await?;
+    Ok(owner.is_some_and(|(id,)| id == user_id))
+}
+
+/// The latest backup of the coordinator's database, for a device of the owner.
+pub(crate) async fn get_backup(
+    State(st): State<AppState>,
+    device: DeviceCtx,
+) -> AppResult<axum::response::Response> {
+    use axum::response::IntoResponse;
+    if !is_owner(&st, &device.user_id).await? {
+        return Err(AppError::forbidden("only the cloud owner's devices keep backups"));
+    }
+    let Some(backups) = &st.backups else {
+        return Err(AppError::not_found("this coordinator doesn't make backups"));
+    };
+    let Some(info) = backups.latest() else {
+        return Err(AppError::not_found("no backup has been taken yet"));
+    };
+    let bytes = tokio::fs::read(backups.latest_path())
+        .await
+        .map_err(|e| AppError::from(anyhow::anyhow!("reading the backup: {e}")))?;
+    // A new snapshot may have replaced the file since `info` was read; say which this is.
+    let blake3 = blake3::hash(&bytes).to_hex().to_string();
+    let created_at = if blake3 == info.blake3 { info.created_at } else { 0 };
+    Ok((
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/octet-stream".to_string(),
+            ),
+            (axum::http::HeaderName::from_static("x-blake3"), blake3),
+            (
+                axum::http::HeaderName::from_static("x-created-at"),
+                created_at.to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub(crate) async fn go_offline(State(st): State<AppState>, device: DeviceCtx) -> AppResult<Json<OkResponse>> {

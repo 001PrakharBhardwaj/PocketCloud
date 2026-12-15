@@ -212,6 +212,28 @@ machine; `--listen none` turns that off.
 
 Each device keeps its settings and stored files in `~/.pocketcloud` (override with `--home`).
 
+### Backups of the coordinator
+
+The coordinator holds the library: which files exist, where they are, and which devices
+belong to you. The files themselves are on your devices, but without the library nobody knows
+what they are. So the coordinator checks every 5 minutes whether anything changed, and if so
+takes a snapshot of its database. The devices of the cloud's owner (the first account) fetch
+it, check it, and keep the newest three in `~/.pocketcloud/coordinator-backups`
+(`pocketcloud backups` lists them).
+
+If the coordinator's machine is lost, copy the newest backup to the new machine and run
+
+```bash
+pocketcloud-coordinator restore <backup file> --db pocketcloud.db
+```
+
+then start the coordinator as usual. A backup holds the coordinator's key, so the cloud
+address stays the same: with the public relays, devices find the new machine by themselves
+(with `--relay none`, run it at the same IP address and port). Files added after the backup
+was taken aren't in it; their devices set them aside in `orphaned/` for 7 days, so they can be
+uploaded again. To move the coordinator on purpose, write a backup with
+`pocketcloud-coordinator backup --out <file>` and restore it on the other machine.
+
 ## Security model
 
 - Passwords are hashed with Argon2. Session, device and ticket tokens are random 256-bit values, and only their hashes are stored.
@@ -223,6 +245,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 - A device serves or accepts a file only with a ticket the coordinator issued **for that device, that file and the device presenting it**: a stolen ticket is useless from anywhere else. Tickets expire (10 minutes for downloads, 1 hour for uploads).
 - Previews are made and kept by the device that stores the photo, never by the coordinator. A device serves them only with a preview ticket the coordinator issued for that device and the device asking (30 minutes); the gateway shows them to a browser only after the coordinator confirms that sign-in owns the file.
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
+- Backups of the coordinator go only to the owner's devices (the owner's own machine runs the coordinator, so this is the same trust). They hold password hashes, never passwords, and the coordinator's key: anyone with a backup could run a coordinator that devices accept, so they're readable by the device's user only. Keep them private, like the key itself.
 - **Not yet:** encryption at rest (Phase 4). The coordinator's optional plain HTTP listener is unencrypted: keep it on `127.0.0.1` (the default) or a network you trust.
 
 ## Roadmap
@@ -232,7 +255,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface and photo previews done |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

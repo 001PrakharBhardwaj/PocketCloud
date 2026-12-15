@@ -57,6 +57,10 @@ struct NodeState {
     /// Files just stored, whose previews should be made now rather than when
     /// first asked for.
     preview_queue: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Backups of the coordinator's database kept here.
+    backups: PathBuf,
+    /// Set while a backup is being fetched.
+    fetching_backup: AtomicBool,
 }
 
 /// A refusal sent back to the requesting device: an HTTP-style status and a message.
@@ -165,6 +169,8 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         preview_passes: std::sync::Mutex::new(HashMap::new()),
         preview_slot: tokio::sync::Semaphore::new(1),
         preview_queue,
+        backups: home.backups(),
+        fetching_backup: AtomicBool::new(false),
     });
 
     // Partly received files are kept so transfers can resume, but not forever.
@@ -334,7 +340,129 @@ async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
     if !done.is_empty() {
         ack(state, done).await?;
     }
+    if let Some(backup) = resp.backup {
+        keep_backup(state, backup);
+    }
     Ok(())
+}
+
+// ---------- backups of the coordinator ----------
+
+/// How many backups of the coordinator a device keeps (the newest).
+pub const KEEP_BACKUPS: usize = 3;
+
+/// A backup this device keeps: when it was taken, and its file.
+#[derive(Debug, Clone)]
+pub struct HeldBackup {
+    pub created_at: i64,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// The backups kept in `dir`, newest first.
+pub fn held_backups(dir: &std::path::Path) -> Vec<HeldBackup> {
+    let mut held = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(created_at) = name
+            .strip_prefix("backup-")
+            .and_then(|rest| rest.strip_suffix(".pcbackup"))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|t| t.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let meta = entry.metadata().ok();
+        held.push((
+            HeldBackup {
+                created_at,
+                path: entry.path(),
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            },
+            meta.and_then(|m| m.modified().ok()),
+        ));
+    }
+    // Two backups can be taken in the same second: then the one fetched last is newer.
+    held.sort_by(|(a, a_kept), (b, b_kept)| b.created_at.cmp(&a.created_at).then_with(|| b_kept.cmp(a_kept)));
+    held.into_iter().map(|(backup, _)| backup).collect()
+}
+
+fn backup_name(info: &BackupInfo) -> String {
+    format!(
+        "backup-{}-{}.pcbackup",
+        info.created_at,
+        &info.blake3[..16.min(info.blake3.len())]
+    )
+}
+
+/// Fetch the coordinator's latest backup in the background, unless it is
+/// already here or being fetched.
+fn keep_backup(state: &Arc<NodeState>, info: BackupInfo) {
+    if !is_valid_hash(&info.blake3) || state.backups.join(backup_name(&info)).exists() {
+        return;
+    }
+    if state.fetching_backup.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = fetch_backup(&state, &info).await {
+            tracing::warn!("couldn't keep a backup of the coordinator: {e:#}");
+        }
+        state.fetching_backup.store(false, Ordering::SeqCst);
+    });
+}
+
+async fn fetch_backup(state: &NodeState, info: &BackupInfo) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(&state.backups).await?;
+    // Leftovers of a fetch that was cut short.
+    if let Ok(mut entries) = tokio::fs::read_dir(&state.backups).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.path().extension().is_some_and(|e| e == "tmp") {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+    if fs2::available_space(&state.backups).unwrap_or(0) < info.size.saturating_mul(2) {
+        anyhow::bail!("not enough free space on this device");
+    }
+    let (status, bytes) = state
+        .coordinator
+        .forward(reqwest::Method::GET, "/api/backup", None)
+        .await?;
+    if status != 200 {
+        anyhow::bail!("the coordinator answered {status}");
+    }
+    if bytes.len() as u64 != info.size || blake3::hash(&bytes).to_hex().as_str() != info.blake3 {
+        // A newer backup replaced it meanwhile, or it was damaged on the way.
+        // The next heartbeat says what's current.
+        anyhow::bail!("the backup that arrived isn't the one announced; trying again later");
+    }
+    let path = state.backups.join(backup_name(info));
+    let tmp = path.with_extension("tmp");
+    tokio::fs::write(&tmp, &bytes).await?;
+    restrict_permissions(&tmp);
+    tokio::fs::rename(&tmp, &path).await?;
+    tracing::info!(size = info.size, "kept a backup of the coordinator");
+    for old in held_backups(&state.backups).into_iter().skip(KEEP_BACKUPS) {
+        let _ = tokio::fs::remove_file(&old.path).await;
+    }
+    Ok(())
+}
+
+/// Backups hold the coordinator's key: readable by this user only.
+fn restrict_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 async fn ack(state: &NodeState, op_ids: Vec<i64>) -> anyhow::Result<()> {

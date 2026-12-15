@@ -156,6 +156,9 @@ laptop, checks it, and only then deletes the phone's copy.
   between devices without the coordinator.
 - If the laptop sleeps, the coordinator pauses with it. For testing, set the laptop to
   stay awake while plugged in.
+- While `serve` runs, the phone keeps backups of the laptop's coordinator (the newest
+  three, a few minutes after each change). `./pocketcloud backups` lists them; the README
+  explains how to restore one if the laptop is ever lost.
 - Termux shows a notification while PocketCloud runs; that's what keeps it alive.
 - If something fails, the message says what happened. `pocketcloud status` and the
   windows running `serve` show more. To see the networking details, run a command with

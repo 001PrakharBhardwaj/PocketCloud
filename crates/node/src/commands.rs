@@ -994,6 +994,34 @@ pub async fn web(home: &Home, listen: String) -> anyhow::Result<()> {
     crate::gateway::serve(gateway, listener, crate::node::shutdown_signal()).await
 }
 
+/// List the backups of the coordinator kept here.
+pub fn backups(home: &Home) -> anyhow::Result<()> {
+    let held = crate::node::held_backups(&home.backups());
+    if held.is_empty() {
+        println!("This device keeps no backups of the coordinator yet.");
+        println!(
+            "The devices of the cloud's owner (the first account) fetch one while they're running, \
+             a few minutes after anything changes."
+        );
+        return Ok(());
+    }
+    let now = now_secs();
+    println!("Backups of the coordinator kept on this device (newest first):");
+    for b in &held {
+        println!(
+            "  {:>10}  {:>9}  {}",
+            human_ago(b.created_at, now),
+            human_bytes(b.size),
+            b.path.display()
+        );
+    }
+    println!();
+    println!("If the coordinator's machine is lost, copy the newest one to the new machine and run:");
+    println!("  pocketcloud-coordinator restore <backup file> --db pocketcloud.db");
+    println!("Each backup holds the coordinator's key: keep these files private.");
+    Ok(())
+}
+
 /// Show this device's network settings, changing them first if asked.
 ///
 /// `relay`: "default" (the free public relays), "none" (same network only) or

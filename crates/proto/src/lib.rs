@@ -141,6 +141,19 @@ pub const MAX_RECEIVING: usize = 256;
 pub struct HeartbeatResponse {
     /// Work the coordinator queued for this device while it was away.
     pub ops: Vec<PendingOp>,
+    /// The latest backup of the coordinator's database, offered to the devices
+    /// of the cloud's owner (fetch it from `/api/backup` if it's new).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupInfo>,
+}
+
+/// A snapshot of the coordinator's database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupInfo {
+    /// When it was taken (Unix seconds).
+    pub created_at: i64,
+    pub size: u64,
+    pub blake3: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

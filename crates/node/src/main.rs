@@ -89,6 +89,9 @@ enum Cmd {
         #[arg(long)]
         bind: Option<String>,
     },
+    /// List the backups of the coordinator's database this device keeps, and
+    /// how to restore one.
+    Backups,
     /// Show your devices, whether they are online, and their free space.
     Devices,
     /// Check the health of your cloud: devices, files, and anything that needs attention.
@@ -236,6 +239,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
         Cmd::Web { listen } => commands::web(&home, listen).await,
         Cmd::Network { relay, bind } => commands::network(&home, relay, bind),
+        Cmd::Backups => commands::backups(&home),
         Cmd::Devices => commands::devices(&home).await,
         Cmd::Status => commands::status(&home).await,
         Cmd::Device { cmd } => match cmd {

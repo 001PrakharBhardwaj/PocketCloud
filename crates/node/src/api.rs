@@ -21,10 +21,12 @@ use std::time::Duration;
 
 /// How long to wait to reach the coordinator.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long one request may take, all told.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Largest answer accepted from the coordinator.
-const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+/// How long one request may take, all told (a backup of a large library over a
+/// slow connection is the longest).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// Largest answer accepted from the coordinator (a backup of the database for
+/// a library of about a million files).
+const MAX_RESPONSE: usize = 512 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Coordinator {

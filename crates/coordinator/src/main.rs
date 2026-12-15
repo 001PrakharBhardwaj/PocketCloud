@@ -15,12 +15,14 @@ use std::time::Duration;
 )]
 struct Args {
     /// SQLite database file for accounts, devices and the file index.
-    #[arg(long, env = "PC_DB", default_value = "pocketcloud.db")]
+    #[arg(long, env = "PC_DB", default_value = "pocketcloud.db", global = true)]
     db: String,
     /// The coordinator's secret key: its identity in the cloud address. Created
     /// on first start. Default: next to the database, ending in .key.
-    #[arg(long, env = "PC_KEY")]
+    #[arg(long, env = "PC_KEY", global = true)]
     key: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Relay that connects devices on other networks: "default" (free public
     /// relays), "none" (devices on this network only), or your own relay's URL.
     #[arg(long, env = "PC_RELAY", default_value = "default")]
@@ -33,6 +35,31 @@ struct Args {
     /// network you trust), or "none".
     #[arg(long, env = "PC_LISTEN", default_value = "127.0.0.1:8080")]
     listen: String,
+    /// How often (in seconds) to check whether anything changed and the owner's
+    /// devices need a new backup of the database.
+    #[arg(long, env = "PC_BACKUP_CHECK_SECS", default_value_t = 300)]
+    backup_check_secs: u64,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Write a backup of the database (and key) to a file now, e.g. to move the
+    /// coordinator to another machine. The owner's devices also keep backups
+    /// automatically.
+    Backup {
+        /// The file to write.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Rebuild the database and key from a backup (one a device kept, or one
+    /// written with `backup`).
+    Restore {
+        /// The backup file.
+        backup: PathBuf,
+        /// Replace an existing database and key (they are kept, renamed).
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[tokio::main]
@@ -44,13 +71,57 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args = Args::parse();
-    let pool = open_db(&args.db).await?;
-
     let key_path = args
         .key
         .clone()
         .unwrap_or_else(|| PathBuf::from(&args.db).with_extension("key"));
+    match &args.command {
+        Some(Command::Restore { backup, force }) => {
+            let restored =
+                pocketcloud_coordinator::backup::restore(backup, args.db.as_ref(), &key_path, *force).await?;
+            for aside in &restored.replaced {
+                println!("Kept the previous file as {}", aside.display());
+            }
+            println!(
+                "Restored the backup taken {}: {} account(s), {} device(s), {} file(s).",
+                pocketcloud_proto::human_ago(restored.created_at, pocketcloud_proto::now_secs()),
+                restored.accounts,
+                restored.devices,
+                restored.files
+            );
+            println!("  Database: {}   Key: {}", args.db, key_path.display());
+            println!("Start the coordinator as usual. Devices reconnect by themselves if this machine");
+            println!("can be reached at the same address (with the public relays, from anywhere).");
+            println!("Files added after the backup was taken aren't in it: their devices set them");
+            println!("aside in their `orphaned` folder for 7 days. Copy them out and upload them again.");
+            return Ok(());
+        }
+        Some(Command::Backup { out }) => {
+            let pool = open_db(&args.db).await?;
+            if !key_path.exists() {
+                anyhow::bail!(
+                    "there's no key at {}: is this the coordinator's database?",
+                    key_path.display()
+                );
+            }
+            let key = std::fs::read_to_string(&key_path)?;
+            let tmp = out.with_extension("pcbackup.tmp");
+            let info = pocketcloud_coordinator::backup::snapshot(&pool, &key, &tmp).await?;
+            std::fs::rename(&tmp, out).with_context(|| format!("writing {}", out.display()))?;
+            pool.close().await;
+            println!(
+                "Wrote a backup of {} ({}) to {}. It holds the coordinator's key: keep it private.",
+                args.db,
+                pocketcloud_proto::human_bytes(info.size),
+                out.display()
+            );
+            return Ok(());
+        }
+        None => {}
+    }
+    let pool = open_db(&args.db).await?;
     let key = load_or_create_key(&key_path)?;
+    let key_text = std::fs::read_to_string(&key_path)?;
     let network = NetworkSettings {
         relay: Some(args.relay.clone()),
         bind: Some(args.bind.clone()),
@@ -93,7 +164,13 @@ async fn main() -> anyhow::Result<()> {
         http,
         iroh: Some(endpoint),
     };
-    serve(listeners, AppState::new(pool, Settings::default()), async {
+    let backups = PathBuf::from(format!("{}-backups", args.db));
+    let settings = Settings {
+        backup_check: Duration::from_secs(args.backup_check_secs.max(1)),
+        ..Settings::default()
+    };
+    let state = AppState::new(pool, settings).with_backups(backups, key_text);
+    serve(listeners, state, async {
         let _ = tokio::signal::ctrl_c().await;
     })
     .await

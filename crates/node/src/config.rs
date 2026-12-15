@@ -63,6 +63,10 @@ impl Home {
     pub fn incoming(&self) -> PathBuf {
         self.root.join("incoming")
     }
+    /// Backups of the coordinator's database that this device keeps.
+    pub fn backups(&self) -> PathBuf {
+        self.root.join("coordinator-backups")
+    }
     /// Previews of stored files (`<id>.jpg`, or `<id>.none` for a file that has none).
     pub fn previews(&self) -> PathBuf {
         self.root.join("previews")

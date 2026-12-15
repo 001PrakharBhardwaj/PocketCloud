@@ -25,10 +25,14 @@ pub const HEARTBEAT: Duration = Duration::from_millis(150);
 /// Devices count as offline after this many seconds of silence in tests.
 pub const OFFLINE_AFTER_SECS: i64 = 2;
 
+/// The test coordinator checks this often whether it needs a new backup.
+pub const BACKUP_CHECK: Duration = Duration::from_millis(200);
+
 /// Settings the test coordinator runs with.
 pub fn test_settings() -> Settings {
     Settings {
         offline_after_secs: OFFLINE_AFTER_SECS,
+        backup_check: BACKUP_CHECK,
         ..Settings::default()
     }
 }
@@ -50,15 +54,26 @@ impl Cloud {
     }
 
     pub async fn start_with(settings: Settings) -> Cloud {
-        let dir = tempfile::tempdir().expect("temp dir");
+        Self::start_in(tempfile::tempdir().expect("temp dir"), settings, None).await
+    }
+
+    /// Start a coordinator on the database and key in `dir` (as left by an
+    /// earlier coordinator, or a restore), on UDP address `bind` if given.
+    pub async fn start_in(dir: TempDir, settings: Settings, bind: Option<std::net::SocketAddr>) -> Cloud {
         let db = dir.path().join("coordinator.db");
         let pool = pocketcloud_coordinator::open_db(db.to_str().unwrap())
             .await
             .expect("open db");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let http_url = format!("http://{}", listener.local_addr().unwrap());
-        let key = pocketcloud_coordinator::load_or_create_key(&dir.path().join("coordinator.key")).unwrap();
-        let endpoint = pocketcloud_coordinator::api_endpoint(key, &local_network())
+        let key_path = dir.path().join("coordinator.key");
+        let key = pocketcloud_coordinator::load_or_create_key(&key_path).unwrap();
+        let key_text = std::fs::read_to_string(&key_path).unwrap();
+        let mut network = local_network();
+        if let Some(bind) = bind {
+            network.bind = Some(bind.to_string());
+        }
+        let endpoint = pocketcloud_coordinator::api_endpoint(key, &network)
             .await
             .expect("coordinator endpoint");
         let url = pocketcloud_coordinator::cloud_address(&endpoint);
@@ -67,13 +82,10 @@ impl Cloud {
             http: Some(listener),
             iroh: Some(endpoint),
         };
-        let task = tokio::spawn(pocketcloud_coordinator::serve(
-            listeners,
-            AppState::new(pool, settings),
-            async {
-                let _ = stopped.await;
-            },
-        ));
+        let state = AppState::new(pool, settings).with_backups(dir.path().join("backups"), key_text);
+        let task = tokio::spawn(pocketcloud_coordinator::serve(listeners, state, async {
+            let _ = stopped.await;
+        }));
         Cloud {
             url,
             http_url,
@@ -81,6 +93,19 @@ impl Cloud {
             stop: Some(stop),
             task: Some(task),
         }
+    }
+
+    /// The UDP address devices reach the coordinator at.
+    pub fn address(&self) -> std::net::SocketAddr {
+        let addr = pocketcloud_net::parse_cloud_address(&self.url).expect("cloud address");
+        let first = *addr.ip_addrs().next().expect("an address");
+        first
+    }
+
+    /// Stop the coordinator and hand back its folder (database, key, backups).
+    pub async fn shut_down(mut self) -> TempDir {
+        self.stop().await;
+        std::mem::replace(&mut self.dir, tempfile::tempdir().expect("temp dir"))
     }
 
     /// Route devices that join from now on through a cable that can be cut: a
