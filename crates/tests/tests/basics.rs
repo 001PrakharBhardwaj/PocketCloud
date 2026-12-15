@@ -2,7 +2,7 @@
 //! capacity limits, offline devices and ticket checks.
 
 use pocketcloud::commands;
-use pocketcloud::transport::{self, TransferRequest};
+use pocketcloud::transport::{self, RequestKind, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 
@@ -227,7 +227,7 @@ async fn devices_refuse_transfers_without_valid_tickets() {
         )
         .await
         .unwrap();
-    let ask = |kind: TicketKind, file_id: &str, ticket: &str| TransferRequest {
+    let ask = |kind: RequestKind, file_id: &str, ticket: &str| TransferRequest {
         kind,
         file_id: file_id.into(),
         ticket: ticket.into(),
@@ -239,29 +239,29 @@ async fn devices_refuse_transfers_without_valid_tickets() {
     };
 
     // ...works for that endpoint.
-    let ok = probe(mine.clone(), ask(TicketKind::Download, &id, &ticket.ticket)).await;
+    let ok = probe(mine.clone(), ask(RequestKind::Download, &id, &ticket.ticket)).await;
     assert_eq!(ok.status, 200, "{ok:?}");
     assert_eq!(ok.size, 100);
 
     // Forged tickets are refused.
-    let r = probe(mine.clone(), ask(TicketKind::Download, &id, "forged")).await;
+    let r = probe(mine.clone(), ask(RequestKind::Download, &id, "forged")).await;
     assert_eq!(r.status, 403, "{r:?}");
-    let r = probe(mine.clone(), ask(TicketKind::Upload, &id, "forged")).await;
+    let r = probe(mine.clone(), ask(RequestKind::Upload, &id, "forged")).await;
     assert_eq!(r.status, 403, "{r:?}");
     // A ticket for downloading can't be used to upload.
-    let r = probe(mine.clone(), ask(TicketKind::Upload, &id, &ticket.ticket)).await;
+    let r = probe(mine.clone(), ask(RequestKind::Upload, &id, &ticket.ticket)).await;
     assert_eq!(r.status, 403, "{r:?}");
     // Ids that aren't file ids never reach the disk.
     let r = probe(
         mine.clone(),
-        ask(TicketKind::Download, "../config.json", &ticket.ticket),
+        ask(RequestKind::Download, "../config.json", &ticket.ticket),
     )
     .await;
     assert_eq!(r.status, 400, "{r:?}");
 
     // A stolen ticket is useless: it only works for the identity it was issued to.
     let thief = transport::client_endpoint(&local_network()).await.unwrap();
-    let r = probe(thief, ask(TicketKind::Download, &id, &ticket.ticket)).await;
+    let r = probe(thief, ask(RequestKind::Download, &id, &ticket.ticket)).await;
     assert_eq!(r.status, 403, "{r:?}");
 
     assert_eq!(

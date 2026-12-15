@@ -74,6 +74,24 @@ async function main() {
   assert.equal(stored.length, 1, "the photo is on the Android phone");
   assert.deepEqual(fs.readFileSync(path.join(work, "android", "blobs", stored[0])), fs.readFileSync(path.join(work, "sunset.png")));
 
+  step("Its preview shows in the list and in the grid");
+  const thumb = row("sunset.png").locator(".icon img");
+  await page.waitForFunction(() => {
+    const i = document.querySelector("#listing .icon img");
+    return i && i.complete && i.naturalWidth > 0;
+  });
+  assert.equal(await thumb.evaluate((i) => i.naturalWidth), 320);
+  await page.click("#layout");
+  assert.equal(await page.textContent("#layout"), "List");
+  await page.locator("#listing.grid").waitFor();
+  await shot("3-grid");
+  await page.reload();
+  await page.locator("#listing.grid").waitFor(); // remembered
+  await row("Holidays").click();
+  await row("sunset.png").waitFor();
+  await page.click("#layout");
+  await page.locator("#listing:not(.grid)").waitFor();
+
   step("View it");
   await row("sunset.png").click();
   const img = page.locator("#viewer-media img");
@@ -82,12 +100,12 @@ async function main() {
     const i = document.querySelector("#viewer-media img");
     return i && i.complete && i.naturalWidth > 0;
   });
-  assert.equal(await img.evaluate((i) => i.naturalWidth), 64);
+  assert.equal(await img.evaluate((i) => i.naturalWidth), 800);
   const href = await page.getAttribute("#viewer-download", "href");
   const download = await page.request.get(new URL(href, base).toString());
   assert.equal(download.status(), 200);
   assert.deepEqual(await download.body(), fs.readFileSync(path.join(work, "sunset.png")));
-  await shot("3-viewer");
+  await shot("4-viewer");
 
   step("Rename it");
   answers.push("beach.png");
@@ -122,7 +140,7 @@ async function main() {
   await page.click(".tab[data-view=devices]");
   assert.equal(await page.locator("#device-list .device").count(), 2);
   assert.match(await page.textContent("#device-list"), /online/);
-  await shot("4-devices");
+  await shot("5-devices");
   await page.click(".tab[data-view=files]");
 
   step("Delete the folder, then the photo (cancelling once)");

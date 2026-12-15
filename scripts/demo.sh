@@ -18,8 +18,9 @@ export PC_PASSWORD="correct-horse-battery"
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 pass() { printf '\033[1;32m   PASS\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m   FAIL\033[0m %s\n' "$*"; exit 1; }
-# Retry a check for up to 5 seconds (for work devices do in the background).
-eventually() { for _ in $(seq 50); do if eval "$1"; then return 0; fi; sleep 0.1; done; return 1; }
+# Retry a check for up to 5 seconds, or $2 tenths of a second (for work devices
+# do in the background).
+eventually() { for _ in $(seq "${2:-50}"); do if eval "$1"; then return 0; fi; sleep 0.1; done; return 1; }
 pc()   { local dev=$1; shift; "$BIN/pocketcloud" --home "$DEMO/$dev" "$@"; }
 
 declare -A PIDS
@@ -109,6 +110,24 @@ curl -sf "$WEB/files/$PHOTO_ID/content" -H "authorization: Bearer $TOKEN" -o "$D
 cmp "$DEMO/files/holiday.jpg" "$DEMO/files/goa-web.jpg" && pass "the photo streams from the phone, whole and verified" || fail "web download differs"
 curl -sf "$WEB/files/$PHOTO_ID/content" -H "authorization: Bearer $TOKEN" -H 'range: bytes=1000-1999' -o "$DEMO/files/goa-part"
 cmp "$DEMO/files/goa-part" <(tail -c +1001 "$DEMO/files/holiday.jpg" | head -c 1000) && pass "byte ranges work (videos can seek)" || fail "range request"
+python3 - "$DEMO/files/sunrise.png" <<'PY'
+import struct, sys, zlib
+w, h = 640, 480
+rows = b"".join(b"\0" + bytes(c for x in range(w) for c in (255, min(255, 60 + y // 2), 40 + x // 4)) for y in range(h))
+chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+PY
+pc laptop put "$DEMO/files/sunrise.png" --to android --into Photos/2026 >/dev/null
+SUNRISE_ID=$(ls "$DEMO/android/blobs" | grep -v "$PHOTO_ID")
+KEY=$(curl -sf -X POST "$WEB/gateway/media-key" -H "authorization: Bearer $TOKEN" | sed -n 's/.*"key":"\([^"]*\)".*/\1/p')
+curl -sf "$WEB/files/$SUNRISE_ID/preview?k=$KEY" -o "$DEMO/files/sunrise-preview.jpg"
+[ "$(head -c 2 "$DEMO/files/sunrise-preview.jpg" | od -An -tx1 | tr -d ' ')" = "ffd8" ] \
+  && pass "a preview of the new photo, made by the phone: $(wc -c <"$DEMO/files/sunrise-preview.jpg") bytes instead of $(wc -c <"$DEMO/files/sunrise.png")" \
+  || fail "no preview"
+[ -f "$DEMO/android/previews/$SUNRISE_ID.jpg" ] && pass "the preview lives on the phone, next to the photo" || fail "preview not on the phone"
+curl -sf -X DELETE "$WEB/api/files/$SUNRISE_ID" -H "authorization: Bearer $TOKEN" >/dev/null
+eventually "[ ! -e '$DEMO/android/blobs/$SUNRISE_ID' ] && [ ! -e '$DEMO/android/previews/$SUNRISE_ID.jpg' ]" 150 \
+  && pass "deleted from the browser: the photo and its preview are gone from the phone" || fail "delete from the browser"
 kill "${PIDS[web]}"; wait "${PIDS[web]}" 2>/dev/null || true; unset "PIDS[web]"
 
 step "Capacity is enforced: the iPhone only lends 5 MB"

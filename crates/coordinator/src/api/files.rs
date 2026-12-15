@@ -516,6 +516,10 @@ pub async fn housekeeping(pool: &SqlitePool, now: i64) -> AppResult<()> {
         .bind(now)
         .execute(pool)
         .await?;
+    sqlx::query("DELETE FROM preview_tickets WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?;
     let stale: Vec<(String,)> =
         sqlx::query_as("SELECT id FROM files WHERE state = 'pending' AND MAX(created_at, touched_at) < ?")
             .bind(now - ABANDON_UPLOAD_AFTER_SECS)

@@ -14,6 +14,7 @@
 //!   upload:   file bytes from `offset`, then end ──►
 //!                                              ◄── TransferReply {status}   (stored and confirmed)
 //!   download:                                  ◄── file bytes from `offset`, then end
+//!   preview:                                   ◄── the preview's bytes (`size` of them), then end
 //! ```
 //!
 //! Messages are a 4-byte big-endian length followed by JSON. A transfer can
@@ -44,10 +45,33 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to wait for a control message.
 pub const MESSAGE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What a transfer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestKind {
+    /// Send a file to the storage device (with an upload ticket).
+    Upload,
+    /// Fetch a file from the storage device (with a download ticket).
+    Download,
+    /// Fetch a stored file's preview (with a preview ticket for the device).
+    Preview,
+}
+
+impl RequestKind {
+    /// The kind of per-file ticket this transfer needs, if it needs one.
+    pub fn ticket_kind(self) -> Option<TicketKind> {
+        match self {
+            RequestKind::Upload => Some(TicketKind::Upload),
+            RequestKind::Download => Some(TicketKind::Download),
+            RequestKind::Preview => None,
+        }
+    }
+}
+
 /// The opening message of a transfer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferRequest {
-    pub kind: TicketKind,
+    pub kind: RequestKind,
     pub file_id: String,
     pub ticket: String,
     /// Download: how many bytes the requester already has.
@@ -65,7 +89,7 @@ pub struct TransferReply {
     /// Upload: how many bytes the storage device already has (send from here).
     #[serde(default)]
     pub offset: u64,
-    /// Download: the size of the stored file.
+    /// Download: the size of the stored file. Preview: the size of the preview.
     #[serde(default)]
     pub size: u64,
 }
@@ -202,7 +226,12 @@ pub fn parse_addr(node_id: &str, node_addr: &str) -> anyhow::Result<EndpointAddr
     Ok(addr)
 }
 
-async fn connect(endpoint: &Endpoint, node_id: &str, node_addr: &str) -> Result<Connection, TransferError> {
+/// Connect to a storage device. One connection can carry many requests.
+pub async fn connect(
+    endpoint: &Endpoint,
+    node_id: &str,
+    node_addr: &str,
+) -> Result<Connection, TransferError> {
     let addr = parse_addr(node_id, node_addr).map_err(|e| TransferError::Refused {
         status: 400,
         message: format!("{e:#}"),
@@ -275,7 +304,7 @@ pub async fn upload(
     let result = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
         let request = TransferRequest {
-            kind: TicketKind::Upload,
+            kind: RequestKind::Upload,
             file_id: ticket.file_id.clone(),
             ticket: ticket.ticket.clone(),
             offset: 0,
@@ -363,7 +392,7 @@ pub async fn open_download(
     let opened = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
         let request = TransferRequest {
-            kind: TicketKind::Download,
+            kind: RequestKind::Download,
             file_id: file_id.to_string(),
             ticket: ticket.to_string(),
             offset,
@@ -459,6 +488,38 @@ pub async fn download(
         let _ = tokio::fs::remove_file(part).await;
     }
     result
+}
+
+/// Fetch the preview of `file_id` over `conn` (a connection to the device
+/// that stores it). A 404 refusal means the file has no preview.
+pub async fn fetch_preview(conn: &Connection, file_id: &str, ticket: &str) -> Result<Vec<u8>, TransferError> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(interrupted)?;
+    let request = TransferRequest {
+        kind: RequestKind::Preview,
+        file_id: file_id.to_string(),
+        ticket: ticket.to_string(),
+        offset: 0,
+    };
+    write_message(&mut send, &request).await.map_err(interrupted)?;
+    send.finish().map_err(interrupted)?;
+    let reply: TransferReply = read_message(&mut recv).await.map_err(interrupted)?;
+    if reply.status != 200 {
+        return Err(TransferError::from_reply(reply));
+    }
+    if reply.size > crate::preview::MAX_PREVIEW_BYTES {
+        return Err(TransferError::Corrupt("the preview is too large".into()));
+    }
+    let mut bytes = vec![0u8; reply.size as usize];
+    let read = tokio::time::timeout(MESSAGE_TIMEOUT, recv.read_exact(&mut bytes)).await;
+    match read {
+        Ok(Ok(())) => Ok(bytes),
+        Ok(Err(e)) => Err(TransferError::Interrupted(format!(
+            "the preview was cut short: {e}"
+        ))),
+        Err(_) => Err(TransferError::Interrupted(
+            "the preview didn't arrive in time".into(),
+        )),
+    }
 }
 
 /// Send just a request and read the first reply. For checking how a storage

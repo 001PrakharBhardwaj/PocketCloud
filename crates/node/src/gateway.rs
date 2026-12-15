@@ -56,6 +56,12 @@ const MAX_MEDIA_KEYS: usize = 10_000;
 const MAX_API_BODY: usize = 1 << 20;
 /// Attempts to deliver a browser upload to its device.
 const UPLOAD_ATTEMPTS: u32 = 3;
+/// Previews kept by the gateway are dropped after this long (they're made again if needed).
+const PREVIEW_CACHE_DAYS: u64 = 30;
+/// A preview ticket is renewed this long before it expires.
+const PREVIEW_TICKET_MARGIN: Duration = Duration::from_secs(120);
+/// How long to wait for a storage device when fetching a preview.
+const PREVIEW_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Gateway {
     coordinator: Coordinator,
@@ -64,6 +70,13 @@ pub struct Gateway {
     /// Uploads from browsers wait here while they are hashed and sent on.
     holding: PathBuf,
     media_keys: Mutex<HashMap<String, (String, Instant)>>,
+    /// Previews fetched from storage devices (`<id>.jpg`, or `<id>.none`), so
+    /// pictures show at once next time, even while their device is offline.
+    preview_cache: PathBuf,
+    /// Preview tickets, by (sign-in, device id), with when to renew them.
+    preview_tickets: Mutex<HashMap<(String, String), (PreviewTicket, Instant)>>,
+    /// Open connections to storage devices, by node id, reused for previews.
+    connections: Mutex<HashMap<String, iroh::endpoint::Connection>>,
 }
 
 impl Gateway {
@@ -76,11 +89,21 @@ impl Gateway {
         // Anything left from before is from uploads that never finished.
         let _ = tokio::fs::remove_dir_all(&holding).await;
         tokio::fs::create_dir_all(&holding).await?;
+        let preview_cache = home.root.join("preview-cache");
+        tokio::fs::create_dir_all(&preview_cache).await?;
+        drop_older_than(
+            &preview_cache,
+            Duration::from_secs(PREVIEW_CACHE_DAYS * 24 * 3600),
+        )
+        .await;
         Ok(Arc::new(Self {
             coordinator: Coordinator::new(&config.server, None),
             endpoint: transport::client_endpoint(&config.network).await?,
             holding,
             media_keys: Mutex::new(HashMap::new()),
+            preview_cache,
+            preview_tickets: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -96,6 +119,7 @@ impl Gateway {
                 post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
             )
             .route("/files/{id}/content", get(content))
+            .route("/files/{id}/preview", get(preview))
             .with_state(self.clone())
     }
 
@@ -107,16 +131,22 @@ impl Gateway {
     /// The coordinator, acting for the browser that sent `headers` (or the
     /// sign-in a media key stands for).
     fn acting_for(&self, headers: &HeaderMap, media_key: Option<&str>) -> Result<Coordinator, Failure> {
-        let token = match media_key {
-            Some(key) => Some(self.redeem_media_key(key)?),
-            None => bearer(headers),
-        };
+        let token = self.sign_in(headers, media_key)?;
         let agent = headers
             .get(USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(|ua| format!("web browser: {ua}"))
             .unwrap_or_else(|| "web browser".into());
         Ok(self.coordinator.with_token(token).with_agent(agent))
+    }
+
+    /// The browser's sign-in token: from the media key if there is one, else
+    /// from the Authorization header.
+    fn sign_in(&self, headers: &HeaderMap, media_key: Option<&str>) -> Result<Option<String>, Failure> {
+        Ok(match media_key {
+            Some(key) => Some(self.redeem_media_key(key)?),
+            None => bearer(headers),
+        })
     }
 
     fn redeem_media_key(&self, key: &str) -> Result<String, Failure> {
@@ -281,6 +311,193 @@ struct ContentQuery {
     k: Option<String>,
     /// Save rather than show.
     download: Option<String>,
+}
+
+// ---------- previews ----------
+
+/// A small picture of a stored photo. The coordinator is asked whether this
+/// sign-in may see the file every time; the picture itself comes from the
+/// gateway's cache or, once, from the device that stores the file.
+async fn preview(
+    State(gw): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    Query(query): Query<ContentQuery>,
+    headers: HeaderMap,
+) -> Result<Response, Failure> {
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid file id".into()))?
+        .to_string();
+    let token = gw.sign_in(&headers, query.k.as_deref())?;
+    let api = gw.acting_for(&headers, query.k.as_deref())?;
+    let file: FileInfo = api.get(&format!("/api/files/{id}")).await?;
+    let none = || Failure(StatusCode::NOT_FOUND, format!("'{}' has no preview", file.name));
+    let jpg_path = gw.preview_cache.join(format!("{id}.jpg"));
+    let none_path = gw.preview_cache.join(format!("{id}.none"));
+    if let Ok(bytes) = tokio::fs::read(&jpg_path).await {
+        return Ok(preview_response(bytes));
+    }
+    if tokio::fs::try_exists(&none_path).await.unwrap_or(false) {
+        return Err(none());
+    }
+    if !file.available {
+        return Err(Failure(
+            StatusCode::NOT_FOUND,
+            format!(
+                "'{}' has no preview here yet: {} is offline",
+                file.name, file.host_device_name
+            ),
+        ));
+    }
+    let token = token.unwrap_or_default();
+    // A second try, if the first fails in a way a new ticket (which carries
+    // the device's current address) or a new connection can fix.
+    let mut retry = false;
+    loop {
+        let ticket = gw
+            .preview_ticket(&api, &token, &file.host_device_id, retry)
+            .await?;
+        let fetched = match gw.connection(&ticket, retry).await {
+            Ok(conn) => transport::fetch_preview(&conn, &id, &ticket.ticket).await,
+            Err(e) => Err(e),
+        };
+        match fetched {
+            Ok(bytes) => {
+                if !bytes.starts_with(&[0xFF, 0xD8]) {
+                    return Err(Failure(
+                        StatusCode::BAD_GATEWAY,
+                        "the device sent a damaged preview".into(),
+                    ));
+                }
+                cache_preview(&gw.preview_cache, &id, "jpg", &bytes).await;
+                return Ok(preview_response(bytes));
+            }
+            Err(TransferError::Refused { status, .. }) if status == crate::node::PREVIEW_NONE_STATUS => {
+                cache_preview(&gw.preview_cache, &id, "none", b"").await;
+                return Err(none());
+            }
+            // An expired ticket, a stale connection, or a device that restarted
+            // somewhere else.
+            Err(TransferError::Refused { status: 403, .. } | TransferError::Interrupted(_)) if !retry => {
+                retry = true
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+impl Gateway {
+    /// A preview ticket for `device_id` under this sign-in, reusing one while it lasts.
+    async fn preview_ticket(
+        &self,
+        api: &Coordinator,
+        token: &str,
+        device_id: &str,
+        renew: bool,
+    ) -> Result<PreviewTicket, Failure> {
+        let key = (token.to_string(), device_id.to_string());
+        if !renew {
+            if let Some((ticket, renew_at)) = self.preview_tickets.lock().unwrap().get(&key) {
+                if *renew_at > Instant::now() {
+                    return Ok(ticket.clone());
+                }
+            }
+        }
+        let ticket: PreviewTicket = api
+            .post(
+                &format!("/api/devices/{device_id}/preview-ticket"),
+                &CreatePreviewTicketRequest {
+                    client_node_id: self.endpoint.id().to_string(),
+                },
+            )
+            .await?;
+        let renew_at =
+            Instant::now() + Duration::from_secs(ticket.expires_in).saturating_sub(PREVIEW_TICKET_MARGIN);
+        let mut tickets = self.preview_tickets.lock().unwrap();
+        let now = Instant::now();
+        tickets.retain(|_, (_, at)| *at > now);
+        tickets.insert(key, (ticket.clone(), renew_at));
+        Ok(ticket)
+    }
+
+    /// A connection to the device a ticket names: the open one if there is one.
+    async fn connection(
+        &self,
+        ticket: &PreviewTicket,
+        fresh: bool,
+    ) -> Result<iroh::endpoint::Connection, TransferError> {
+        if !fresh {
+            let open = self.connections.lock().unwrap().get(&ticket.node_id).cloned();
+            if let Some(conn) = open {
+                if conn.close_reason().is_none() {
+                    return Ok(conn);
+                }
+            }
+        }
+        let conn = tokio::time::timeout(
+            PREVIEW_CONNECT_TIMEOUT,
+            transport::connect(&self.endpoint, &ticket.node_id, &ticket.node_addr),
+        )
+        .await
+        .map_err(|_| TransferError::Interrupted("the device didn't answer".into()))??;
+        if let Some(old) = self
+            .connections
+            .lock()
+            .unwrap()
+            .insert(ticket.node_id.clone(), conn.clone())
+        {
+            old.close(0u32.into(), b"replaced");
+        }
+        Ok(conn)
+    }
+}
+
+fn preview_response(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (CONTENT_TYPE, "image/jpeg"),
+            (CACHE_CONTROL, "private, max-age=86400"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Keep a preview (or the fact that there is none) for next time. Written
+/// under another name first, so a half-written one is never served.
+async fn cache_preview(dir: &std::path::Path, id: &str, kind: &str, bytes: &[u8]) {
+    let tmp = dir.join(format!("{id}.{}.tmp", uuid::Uuid::new_v4()));
+    let done = async {
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, dir.join(format!("{id}.{kind}"))).await
+    }
+    .await;
+    if let Err(e) = done {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        tracing::warn!("could not keep a preview: {e}");
+    }
+}
+
+/// Delete files in `dir` last changed more than `age` ago (and leftovers of
+/// unfinished writes).
+async fn drop_older_than(dir: &std::path::Path, age: Duration) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let unfinished = path.extension().is_some_and(|e| e == "tmp");
+        let old = entry
+            .metadata()
+            .await
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if unfinished || old {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
 }
 
 async fn content(

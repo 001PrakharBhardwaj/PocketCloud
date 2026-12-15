@@ -581,3 +581,88 @@ pub async fn pull(dev: &Device, source: &RelocationSource) -> Vec<u8> {
         .await
         .unwrap_or_else(|e| panic!("fetch from source: {e}"))
 }
+
+/// A browser talking to a gateway that runs on `host`'s home folder.
+pub struct Browser {
+    pub base: String,
+    pub http: reqwest::Client,
+    pub token: Option<String>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Browser {
+    pub async fn open(host: &Device) -> Browser {
+        let config = host.home.load().unwrap();
+        let gateway = pocketcloud::gateway::Gateway::new(&host.home, &config)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(pocketcloud::gateway::serve(gateway, listener, async {
+            let _ = stopped.await;
+        }));
+        Browser {
+            base,
+            http: reqwest::Client::builder()
+                .user_agent("Mozilla/5.0 (iPhone) Safari")
+                .no_proxy()
+                .build()
+                .unwrap(),
+            token: None,
+            _stop: stop,
+        }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let r = self.http.request(method, self.url(path));
+        match &self.token {
+            Some(t) => r.bearer_auth(t),
+            None => r,
+        }
+    }
+
+    pub async fn sign_in(&mut self) {
+        let resp = self
+            .request(reqwest::Method::POST, "/api/login")
+            .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: TokenResponse = resp.json().await.unwrap();
+        self.token = Some(body.token);
+    }
+
+    pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
+        let resp = self.request(reqwest::Method::GET, path).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "{path}");
+        resp.json().await.unwrap()
+    }
+
+    pub async fn upload(&self, name: &str, to: &DeviceInfo, bytes: Vec<u8>) -> reqwest::Response {
+        self.request(
+            reqwest::Method::POST,
+            &format!("/files?name={}&to={}", name.replace(' ', "%20"), to.id),
+        )
+        .body(bytes)
+        .send()
+        .await
+        .unwrap()
+    }
+
+    pub async fn media_key(&self) -> String {
+        let resp = self
+            .request(reqwest::Method::POST, "/gateway/media-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        v["key"].as_str().unwrap().to_string()
+    }
+}

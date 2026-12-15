@@ -14,6 +14,7 @@ const state = {
   folder: "",
   view: "files",
   open: null,
+  layout: localStorage.getItem("pc.layout") === "grid" ? "grid" : "list",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -76,6 +77,10 @@ async function mediaKey() {
   return state.mediaKey;
 }
 
+function previewUrl(file, key) {
+  return `/files/${encodeURIComponent(file.id)}/preview?k=${encodeURIComponent(key)}`;
+}
+
 function contentUrl(file, key, download = false) {
   return `/files/${encodeURIComponent(file.id)}/content?k=${encodeURIComponent(key)}${download ? "&download=1" : ""}`;
 }
@@ -134,6 +139,27 @@ function kind(name) {
   return "other";
 }
 
+/** Pictures the storage devices can make previews of. */
+const PREVIEWABLE = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff"]);
+
+function hasPreview(file) {
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  return PREVIEWABLE.has(ext) && file.state !== "pending" && file.state !== "deleting";
+}
+
+/** The file's icon, covered by its preview once that loads (if it has one). */
+function fileIcon(file) {
+  const box = el("div", { className: "icon" }, ICONS[kind(file.name)]);
+  if (hasPreview(file) && state.mediaKey) {
+    const img = el("img", { alt: "", loading: "lazy", decoding: "async" });
+    // No preview (or not reachable now): the icon stays.
+    img.addEventListener("error", () => img.remove(), { once: true });
+    img.src = previewUrl(file, state.mediaKey);
+    box.append(img);
+  }
+  return box;
+}
+
 const ICONS = { image: "🖼️", video: "🎬", audio: "🎵", pdf: "📄", text: "📝", other: "📦", folder: "📁" };
 
 /** Where a file is and whether it can be opened now, in words. */
@@ -181,6 +207,10 @@ function renderFiles() {
 
   const list = $("listing");
   list.replaceChildren();
+  list.classList.toggle("grid", state.layout === "grid");
+  const layout = $("layout");
+  layout.textContent = state.layout === "grid" ? "List" : "Grid";
+  layout.setAttribute("aria-label", state.layout === "grid" ? "Show as list" : "Show as grid");
   const folders = state.library.folders.filter((f) => f.parent_id === state.folder).sort(byName);
   const files = state.library.files.filter((f) => f.folder_id === state.folder).sort(byName);
   for (const folder of folders) {
@@ -195,7 +225,7 @@ function renderFiles() {
   for (const file of files) {
     const status = fileStatus(file);
     list.append(el("li", { className: `row${file.available ? "" : " unavailable"}`, onclick: () => openFile(file.id) },
-      el("div", { className: "icon" }, ICONS[kind(file.name)]),
+      fileIcon(file),
       el("div", { className: "main" },
         el("div", { className: "name" }, file.name),
         el("div", { className: "sub" },
@@ -235,6 +265,8 @@ async function refresh() {
   const [library, devices] = await Promise.all([api("GET", "/api/library"), api("GET", "/api/devices")]);
   state.library = library;
   state.devices = devices;
+  // Previews are loaded with a media key; without one the icons stay.
+  await mediaKey().catch(() => null);
   renderFiles();
   renderDevices();
 }
@@ -561,6 +593,11 @@ function wire() {
   $("sign-out").addEventListener("click", signOut);
   for (const tab of document.querySelectorAll(".tab")) tab.addEventListener("click", () => showView(tab.dataset.view));
   $("new-folder").addEventListener("click", newFolder);
+  $("layout").addEventListener("click", () => {
+    state.layout = state.layout === "grid" ? "list" : "grid";
+    localStorage.setItem("pc.layout", state.layout);
+    renderFiles();
+  });
   $("upload").addEventListener("click", openUploader);
   $("upload-files").addEventListener("change", renderTargets);
   $("upload-form").addEventListener("submit", startUpload);

@@ -1,95 +1,11 @@
 //! The gateway: PocketCloud for web browsers (the iPhone, and the apps'
 //! windows). These tests talk to it over plain HTTP, as a browser does.
 
-use pocketcloud::gateway::Gateway;
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE};
 use reqwest::StatusCode;
 use serde_json::Value;
-
-/// A browser talking to a gateway that runs on `host`'s home folder.
-struct Browser {
-    base: String,
-    http: reqwest::Client,
-    token: Option<String>,
-    _stop: tokio::sync::oneshot::Sender<()>,
-}
-
-impl Browser {
-    async fn open(host: &Device) -> Browser {
-        let config = host.home.load().unwrap();
-        let gateway = Gateway::new(&host.home, &config).await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        tokio::spawn(pocketcloud::gateway::serve(gateway, listener, async {
-            let _ = stopped.await;
-        }));
-        Browser {
-            base,
-            http: reqwest::Client::builder()
-                .user_agent("Mozilla/5.0 (iPhone) Safari")
-                .no_proxy()
-                .build()
-                .unwrap(),
-            token: None,
-            _stop: stop,
-        }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
-    }
-
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let r = self.http.request(method, self.url(path));
-        match &self.token {
-            Some(t) => r.bearer_auth(t),
-            None => r,
-        }
-    }
-
-    async fn sign_in(&mut self) {
-        let resp = self
-            .request(reqwest::Method::POST, "/api/login")
-            .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body: TokenResponse = resp.json().await.unwrap();
-        self.token = Some(body.token);
-    }
-
-    async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
-        let resp = self.request(reqwest::Method::GET, path).send().await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "{path}");
-        resp.json().await.unwrap()
-    }
-
-    async fn upload(&self, name: &str, to: &DeviceInfo, bytes: Vec<u8>) -> reqwest::Response {
-        self.request(
-            reqwest::Method::POST,
-            &format!("/files?name={}&to={}", name.replace(' ', "%20"), to.id),
-        )
-        .body(bytes)
-        .send()
-        .await
-        .unwrap()
-    }
-
-    async fn media_key(&self) -> String {
-        let resp = self
-            .request(reqwest::Method::POST, "/gateway/media-key")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v: Value = resp.json().await.unwrap();
-        v["key"].as_str().unwrap().to_string()
-    }
-}
 
 fn device<'a>(list: &'a [DeviceInfo], name: &str) -> &'a DeviceInfo {
     list.iter().find(|d| d.name == name).unwrap()

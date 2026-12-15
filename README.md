@@ -196,8 +196,10 @@ and open `http://<laptop-address>:8800` in Safari. Sign in with your account to 
 library and its folders, see which device holds each file and whether it's online, view
 photos and play videos and music (streamed from whichever device stores them; videos can
 seek), download originals, upload to the device you choose (each shows its free space),
-rename, move between folders or devices, and delete. The Devices tab shows each device's
-storage. In Safari, *Share → Add to Home Screen* gives it an icon. It's plain HTTP, so use it
+rename, move between folders or devices, and delete. Photos show as small previews, in a
+list or a grid; the device storing a photo makes its preview (JPEG, PNG, GIF, WebP, BMP and
+TIFF for now), and the gateway keeps the ones it has shown, so they still appear while that
+device is offline. The Devices tab shows each device's storage. In Safari, *Share → Add to Home Screen* gives it an icon. It's plain HTTP, so use it
 only on a network you trust (your home Wi-Fi, or Tailscale when you're out).
 
 Networking needs no setup. To change it on a device, use `pocketcloud network`:
@@ -219,6 +221,7 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 - The coordinator and every device have permanent network identities (key pairs whose secrets never leave the machine). The cloud address names the coordinator's identity, so devices only ever talk to the real coordinator. The coordinator accepts only the identity a device joined with, and tells devices whom they are talking to.
 - With the public relays, the coordinator publishes which relay it uses (not its IP addresses) to iroh's free lookup service, so devices still find it if that changes. With `--relay none` or your own relay, nothing is published.
 - A device serves or accepts a file only with a ticket the coordinator issued **for that device, that file and the device presenting it**: a stolen ticket is useless from anywhere else. Tickets expire (10 minutes for downloads, 1 hour for uploads).
+- Previews are made and kept by the device that stores the photo, never by the coordinator. A device serves them only with a preview ticket the coordinator issued for that device and the device asking (30 minutes); the gateway shows them to a browser only after the coordinator confirms that sign-in owns the file.
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
 - **Not yet:** encryption at rest (Phase 4). The coordinator's optional plain HTTP listener is unencrypted: keep it on `127.0.0.1` (the default) or a network you trust.
 
@@ -228,8 +231,8 @@ Each device keeps its settings and stored files in `~/.pocketcloud` (override wi
 |---|---|---|
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
-| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | in progress: encrypted connections everywhere (devices and coordinator), identities, resumable transfers done; testing across real networks next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | |
+| 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface and photo previews done |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

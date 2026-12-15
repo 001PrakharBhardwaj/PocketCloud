@@ -63,6 +63,10 @@ impl Home {
     pub fn incoming(&self) -> PathBuf {
         self.root.join("incoming")
     }
+    /// Previews of stored files (`<id>.jpg`, or `<id>.none` for a file that has none).
+    pub fn previews(&self) -> PathBuf {
+        self.root.join("previews")
+    }
     /// Stored files the library didn't expect on this device, set aside for a
     /// while before they are deleted.
     pub fn orphaned(&self) -> PathBuf {
@@ -89,11 +93,13 @@ impl Home {
         }
         std::fs::rename(&blobs, &dest).with_context(|| format!("moving {} aside", blobs.display()))?;
         std::fs::create_dir_all(&blobs)?;
+        // Previews can be made again from the files; they aren't kept.
+        let _ = std::fs::remove_dir_all(self.previews());
         Ok(Some(dest))
     }
 
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
-        for dir in [self.root.clone(), self.blobs(), self.incoming()] {
+        for dir in [self.root.clone(), self.blobs(), self.incoming(), self.previews()] {
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         Ok(())

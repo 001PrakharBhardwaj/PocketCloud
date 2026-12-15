@@ -23,6 +23,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 iroh = { workspace = true }
+image = { workspace = true }
 reqwest = { workspace = true }
 rpassword = "7"
 serde = { workspace = true }
@@ -31,3 +32,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

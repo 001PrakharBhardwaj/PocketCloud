@@ -9,7 +9,7 @@
 use crate::api::failure_status;
 use crate::api::Coordinator;
 use crate::config::{Config, Home};
-use crate::transport::{self, TransferError, TransferReply, TransferRequest, BLOBS_ALPN};
+use crate::transport::{self, RequestKind, TransferError, TransferReply, TransferRequest, BLOBS_ALPN};
 use anyhow::Context;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::Endpoint;
@@ -48,6 +48,15 @@ struct NodeState {
     blobs: PathBuf,
     incoming: PathBuf,
     orphaned: PathBuf,
+    previews: PathBuf,
+    /// Preview tickets the coordinator confirmed, by (ticket, peer), with when
+    /// they stop working. Previews keep loading without asking it every time.
+    preview_passes: std::sync::Mutex<HashMap<(String, String), Instant>>,
+    /// Previews are made one at a time: decoding a photo takes a lot of memory.
+    preview_slot: tokio::sync::Semaphore,
+    /// Files just stored, whose previews should be made now rather than when
+    /// first asked for.
+    preview_queue: tokio::sync::mpsc::UnboundedSender<String>,
 }
 
 /// A refusal sent back to the requesting device: an HTTP-style status and a message.
@@ -137,6 +146,7 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
     let key = transport::device_key(&device)?;
     let endpoint = transport::bind(&config.network, key, vec![BLOBS_ALPN.to_vec()]).await?;
     let coordinator = Coordinator::new(&config.server, Some(device.token.clone()));
+    let (preview_queue, previews_wanted) = tokio::sync::mpsc::unbounded_channel();
     let state = Arc::new(NodeState {
         coordinator,
         endpoint: endpoint.clone(),
@@ -151,10 +161,15 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         blobs: home.blobs(),
         incoming: home.incoming(),
         orphaned: home.orphaned(),
+        previews: home.previews(),
+        preview_passes: std::sync::Mutex::new(HashMap::new()),
+        preview_slot: tokio::sync::Semaphore::new(1),
+        preview_queue,
     });
 
     // Partly received files are kept so transfers can resume, but not forever.
     purge_older_than(&state.incoming, STALE_PARTIAL).await;
+    sweep_previews(&state).await;
 
     let requested = options.shutdown.unwrap_or_else(|| Box::pin(shutdown_signal()));
 
@@ -172,6 +187,7 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         state.clone(),
         options.inventory_interval,
     )));
+    let previewer = AbortOnDrop(tokio::spawn(preview_loop(state.clone(), previews_wanted)));
     tokio::select! {
         _ = requested => {}
         _ = state.removed_signal.notified() => {}
@@ -179,6 +195,7 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
 
     drop(heartbeat);
     drop(inventory);
+    drop(previewer);
     drop(server);
     endpoint.close().await;
     if state.removed.load(Ordering::SeqCst) {
@@ -341,6 +358,7 @@ async fn delete_local(state: &NodeState, id: &str) -> bool {
             }
         }
     }
+    forget_preview(state, id).await;
     ok
 }
 
@@ -430,11 +448,14 @@ async fn set_aside(state: &NodeState, id: &str) {
     }
     .await;
     match result {
-        Ok(()) => tracing::warn!(
-            file_id = %id,
-            "this file isn't in your library; moved it to {} (deleted after 7 days)",
-            to.display()
-        ),
+        Ok(()) => {
+            forget_preview(state, id).await;
+            tracing::warn!(
+                file_id = %id,
+                "this file isn't in your library; moved it to {} (deleted after 7 days)",
+                to.display()
+            )
+        }
         Err(e) => tracing::warn!(file_id = %id, "could not set aside an unexpected file: {e}"),
     }
 }
@@ -609,7 +630,10 @@ async fn fetch_for_move(state: &NodeState, relocation_id: &str, file_id: &str) -
         )
         .await;
     match complete {
-        Ok(_) => FetchOutcome::Moved,
+        Ok(_) => {
+            let _ = state.preview_queue.send(id.clone());
+            FetchOutcome::Moved
+        }
         Err(e) if refused(&e) => {
             // The move was called off; this copy is not the file's home.
             let _ = tokio::fs::remove_file(&dest).await;
@@ -658,8 +682,9 @@ async fn serve_stream(state: &NodeState, peer: &str, mut send: SendStream, mut r
         }
     };
     let result = match request.kind {
-        TicketKind::Upload => receive_file(state, peer, &request, &mut send, &mut recv).await,
-        TicketKind::Download => send_file(state, peer, &request, &mut send).await,
+        RequestKind::Upload => receive_file(state, peer, &request, &mut send, &mut recv).await,
+        RequestKind::Download => send_file(state, peer, &request, &mut send).await,
+        RequestKind::Preview => send_preview(state, peer, &request, &mut send).await,
     };
     if let Err(NodeError(status, message)) = result {
         let _ = transport::write_message(&mut send, &TransferReply::error(status, message)).await;
@@ -693,7 +718,7 @@ async fn authorize(
                 NodeError(502, format!("this device can't reach the coordinator: {e:#}"))
             }
         })?;
-    if info.file_id != file_id || info.kind != request.kind {
+    if info.file_id != file_id || Some(info.kind) != request.kind.ticket_kind() {
         return Err(NodeError(403, "ticket is not for this transfer".into()));
     }
     Ok(info)
@@ -799,6 +824,7 @@ async fn receive_file(
     match commit {
         Ok(_) => {
             tracing::info!(file_id = %id, size = info.size, "stored file");
+            let _ = state.preview_queue.send(id.clone());
             transport::write_message(send, &TransferReply::ok())
                 .await
                 .map_err(|e| NodeError(500, format!("{e}")))
@@ -860,6 +886,206 @@ async fn send_file(
         }
     }
     Ok(())
+}
+
+// ---------- previews ----------
+
+/// Most preview tickets remembered at once.
+const MAX_PREVIEW_PASSES: usize = 1024;
+
+/// Ask the coordinator (unless it already said so recently) whether this
+/// preview ticket lets `peer` fetch previews from this device.
+async fn authorize_preview(state: &NodeState, request: &TransferRequest, peer: &str) -> NodeResult<()> {
+    let key = (request.ticket.clone(), peer.to_string());
+    let now = Instant::now();
+    if let Some(until) = state.preview_passes.lock().unwrap().get(&key) {
+        if *until > now {
+            return Ok(());
+        }
+    }
+    let answer: RedeemPreviewTicketResponse = state
+        .coordinator
+        .post(
+            "/api/preview-tickets/redeem",
+            &RedeemPreviewTicketRequest {
+                ticket: request.ticket.clone(),
+                peer_node_id: peer.to_string(),
+            },
+        )
+        .await
+        .map_err(|e| {
+            if refused(&e) {
+                NodeError(403, format!("{e:#}"))
+            } else {
+                NodeError(502, format!("this device can't reach the coordinator: {e:#}"))
+            }
+        })?;
+    let lifetime = Duration::from_secs(answer.expires_in.min(PREVIEW_PASS_MAX_SECS));
+    let mut passes = state.preview_passes.lock().unwrap();
+    passes.retain(|_, until| *until > now);
+    if passes.len() >= MAX_PREVIEW_PASSES {
+        passes.clear();
+    }
+    passes.insert(key, now + lifetime);
+    Ok(())
+}
+
+/// The refusal for a file that has no preview (it isn't a picture this app can
+/// read). Unlike 404 (not stored here), this answer doesn't change.
+pub const PREVIEW_NONE_STATUS: u16 = 415;
+
+/// A remembered preview ticket is trusted for at most this long.
+const PREVIEW_PASS_MAX_SECS: u64 = 30 * 60;
+
+/// Send the preview of a stored file, making it first if needed.
+async fn send_preview(
+    state: &NodeState,
+    peer: &str,
+    request: &TransferRequest,
+    send: &mut SendStream,
+) -> NodeResult<()> {
+    let id = checked_id(&request.file_id)?;
+    authorize_preview(state, request, peer).await?;
+    let Some(bytes) = preview_of(state, &id).await? else {
+        return Err(NodeError(PREVIEW_NONE_STATUS, "this file has no preview".into()));
+    };
+    let ready = TransferReply {
+        size: bytes.len() as u64,
+        ..TransferReply::ok()
+    };
+    let io = |e: anyhow::Error| NodeError(500, format!("{e}"));
+    transport::write_message(send, &ready).await.map_err(io)?;
+    // The requester may have gone away; nothing to do about it.
+    let _ = send.write_all(&bytes).await;
+    Ok(())
+}
+
+fn preview_paths(state: &NodeState, id: &str) -> (PathBuf, PathBuf) {
+    (
+        state.previews.join(format!("{id}.jpg")),
+        state.previews.join(format!("{id}.none")),
+    )
+}
+
+/// The preview of stored file `id`: made earlier, or made now. `None` if the
+/// file isn't a picture this app can read.
+async fn preview_of(state: &NodeState, id: &str) -> NodeResult<Option<Vec<u8>>> {
+    let (jpg, none) = preview_paths(state, id);
+    let blob = state.blobs.join(id);
+    if !tokio::fs::try_exists(&blob).await.unwrap_or(false) {
+        return Err(NodeError(404, "the file isn't stored on this device".into()));
+    }
+    if let Some(found) = read_preview(&jpg, &none).await? {
+        return Ok(found);
+    }
+    let _slot = state.preview_slot.acquire().await;
+    // It may have been made while waiting.
+    if let Some(found) = read_preview(&jpg, &none).await? {
+        return Ok(found);
+    }
+    let made = tokio::task::spawn_blocking({
+        let blob = blob.clone();
+        move || crate::preview::make(&blob)
+    })
+    .await
+    .map_err(|e| NodeError(500, format!("making the preview failed: {e}")))?;
+    let made = match made {
+        Ok(made) => made,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NodeError(404, "the file isn't stored on this device".into()))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (path, bytes): (&PathBuf, &[u8]) = match &made {
+        Some(bytes) => (&jpg, bytes),
+        None => (&none, b""),
+    };
+    // Written under another name first, so a half-written preview is never served.
+    let tmp = state.previews.join(format!("{id}.tmp"));
+    tokio::fs::create_dir_all(&state.previews).await?;
+    tokio::fs::write(&tmp, bytes).await?;
+    tokio::fs::rename(&tmp, path).await?;
+    // The file may have been deleted meanwhile; then its preview goes too.
+    if !tokio::fs::try_exists(&blob).await.unwrap_or(false) {
+        forget_preview(state, id).await;
+    }
+    Ok(made)
+}
+
+/// `Some(preview)` if it was made already (`Some(None)`: the file has none).
+async fn read_preview(jpg: &std::path::Path, none: &std::path::Path) -> NodeResult<Option<Option<Vec<u8>>>> {
+    match tokio::fs::read(jpg).await {
+        Ok(bytes) => return Ok(Some(Some(bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if tokio::fs::try_exists(none).await.unwrap_or(false) {
+        return Ok(Some(None));
+    }
+    Ok(None)
+}
+
+/// Remove a file's preview (it was deleted or set aside).
+async fn forget_preview(state: &NodeState, id: &str) {
+    let (jpg, none) = preview_paths(state, id);
+    for path in [jpg, none] {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!("could not remove {}: {e}", path.display()),
+        }
+    }
+}
+
+/// Make previews of newly stored files, one after another.
+async fn preview_loop(state: Arc<NodeState>, mut wanted: tokio::sync::mpsc::UnboundedReceiver<String>) {
+    while let Some(id) = wanted.recv().await {
+        if let Err(NodeError(_, why)) = preview_of(&state, &id).await {
+            tracing::debug!(file_id = %id, "no preview made: {why}");
+        }
+    }
+}
+
+/// Remove previews whose files are no longer here, and leftovers of previews
+/// that were being written when the app stopped. Then queue previews for the
+/// stored files that don't have one yet (stored before previews existed, or
+/// while the app was stopped), to be made in the background.
+async fn sweep_previews(state: &NodeState) {
+    let Ok(mut entries) = tokio::fs::read_dir(&state.previews).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let keep = match (
+            path.file_stem().and_then(|s| s.to_str()),
+            path.extension().and_then(|s| s.to_str()),
+        ) {
+            (Some(stem), Some("jpg" | "none")) => {
+                checked_id(stem).ok().as_deref() == Some(stem)
+                    && tokio::fs::try_exists(state.blobs.join(stem))
+                        .await
+                        .unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !keep {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+    let Ok(mut stored) = tokio::fs::read_dir(&state.blobs).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = stored.next_entry().await {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if checked_id(id).ok().as_deref() != Some(id) {
+            continue;
+        }
+        let (jpg, none) = preview_paths(state, id);
+        if !jpg.exists() && !none.exists() {
+            let _ = state.preview_queue.send(id.to_string());
+        }
+    }
 }
 
 /// Delete files in `dir` that haven't changed for longer than `age`.

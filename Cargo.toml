@@ -20,6 +20,8 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 iroh = "1.7"
+# Previews: pure Rust decoders only, so every platform builds the same way.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
@@ -34,4 +36,11 @@ uuid = { version = "1", features = ["v4"] }
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# Decoding photos unoptimised is slow enough to time tests out.
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
 opt-level = 3

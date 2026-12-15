@@ -364,6 +364,39 @@ pub struct TransferTicket {
     pub node_addr: String,
 }
 
+/// Ask for permission to fetch previews from one storage device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatePreviewTicketRequest {
+    /// Network identity of the device that will fetch the previews; the ticket works for it only.
+    pub client_node_id: String,
+}
+
+/// Permission to fetch the previews of every file stored on one device, for a while.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewTicket {
+    pub device_id: String,
+    pub ticket: String,
+    /// The storage device's network identity and current address.
+    pub node_id: String,
+    pub node_addr: String,
+    /// Seconds until the ticket stops working.
+    pub expires_in: u64,
+}
+
+/// A storage device checks a preview ticket presented to it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemPreviewTicketRequest {
+    pub ticket: String,
+    /// The verified network identity of the device presenting the ticket.
+    pub peer_node_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RedeemPreviewTicketResponse {
+    /// Seconds the ticket remains valid; the storage device may remember it until then.
+    pub expires_in: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TicketKind {

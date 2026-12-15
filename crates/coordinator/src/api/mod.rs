@@ -9,9 +9,11 @@ mod devices;
 mod files;
 mod folders;
 mod inventory;
+mod previews;
 mod relocations;
 
 pub use files::{housekeeping, janitor, ABANDON_UPLOAD_AFTER_SECS};
+pub use previews::PREVIEW_TICKET_SECS;
 pub use relocations::RELOCATION_TIMEOUT_SECS;
 
 use crate::AppState;
@@ -39,6 +41,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/devices/{id}",
             axum::routing::patch(devices::update_device).delete(devices::remove_device),
+        )
+        .route(
+            "/api/devices/{id}/preview-ticket",
+            post(previews::create_preview_ticket),
         )
         .route("/api/devices/heartbeat", post(devices::heartbeat))
         // A device with many files sends a long list.
@@ -76,6 +82,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/relocations/{id}/fail", post(relocations::fail_relocation))
         .route("/api/uploads", post(files::create_upload))
         .route("/api/tickets/redeem", post(files::redeem_ticket))
+        .route(
+            "/api/preview-tickets/redeem",
+            post(previews::redeem_preview_ticket),
+        )
         .with_state(state)
 }
 

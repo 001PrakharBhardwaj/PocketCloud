@@ -9,4 +9,5 @@ pub mod commands;
 pub mod config;
 pub mod gateway;
 pub mod node;
+pub mod preview;
 pub mod transport;

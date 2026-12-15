@@ -49,8 +49,16 @@ sleep 1.5 # first heartbeats
 # A small, real PNG to upload and view.
 python3 - "$CHECK/sunset.png" <<'PY'
 import struct, sys, zlib
-w, h = 64, 48
-rows = b"".join(b"\0" + b"".join(bytes((255, 120 + 2 * y, 40 + x)) for x in range(w)) for y in range(h))
+w, h = 800, 600
+# A sunset: sky fading from orange to purple, a sun, dark sea below.
+def pixel(x, y):
+    if (x - 400) ** 2 + (y - 330) ** 2 < 70 ** 2 and y < 360:
+        return (255, 214, 102)
+    if y >= 360:
+        return (20, 40 + y // 12, 90 + y // 10)
+    t = y / 360
+    return (int(255 - 90 * t), int(140 - 90 * t), int(60 + 90 * t))
+rows = b"".join(b"\0" + b"".join(bytes(pixel(x, y)) for x in range(w)) for y in range(h))
 chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
 open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 PY
