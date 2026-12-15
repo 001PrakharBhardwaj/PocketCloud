@@ -61,6 +61,8 @@ struct NodeState {
     backups: PathBuf,
     /// Set while a backup is being fetched.
     fetching_backup: AtomicBool,
+    /// Held while a heartbeat is under way, so stopping can wait for it.
+    beating: tokio::sync::Mutex<()>,
 }
 
 /// A refusal sent back to the requesting device: an HTTP-style status and a message.
@@ -171,6 +173,7 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         preview_queue,
         backups: home.backups(),
         fetching_backup: AtomicBool::new(false),
+        beating: tokio::sync::Mutex::new(()),
     });
 
     // Partly received files are kept so transfers can resume, but not forever.
@@ -199,6 +202,10 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         _ = state.removed_signal.notified() => {}
     }
 
+    // A heartbeat already on its way must be answered before the goodbye is
+    // sent: landing after it, it would mark this device online again. Holding
+    // the lock also keeps another one from starting.
+    let _quiet = tokio::time::timeout(OFFLINE_NOTICE_PATIENCE, state.beating.lock()).await;
     drop(heartbeat);
     drop(inventory);
     drop(previewer);
@@ -209,10 +216,20 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
     }
     // Tell the coordinator right away instead of waiting for the timeout. Only a
     // courtesy: if the coordinator can't be reached, don't hold up stopping.
-    let _ = tokio::time::timeout(
-        OFFLINE_NOTICE_PATIENCE,
-        state.coordinator.post_empty::<OkResponse>("/api/devices/offline"),
-    )
+    let _ = tokio::time::timeout(OFFLINE_NOTICE_PATIENCE, async {
+        loop {
+            match state
+                .coordinator
+                .post_empty::<OkResponse>("/api/devices/offline")
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if refused(&e) => break,
+                // A connection that broke just now: a new one may work.
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    })
     .await;
     println!(
         "'{}' is now offline. Its files stay in the library and show as unavailable.",
@@ -273,7 +290,11 @@ pub(crate) async fn shutdown_signal() {
 async fn heartbeat_loop(state: Arc<NodeState>, interval: Duration) {
     let mut connected = None;
     loop {
-        match heartbeat_once(&state).await {
+        let beat = {
+            let _beating = state.beating.lock().await;
+            heartbeat_once(&state).await
+        };
+        match beat {
             Ok(()) => {
                 if connected != Some(true) {
                     tracing::info!("connected to coordinator");

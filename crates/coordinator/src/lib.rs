@@ -188,10 +188,11 @@ pub async fn serve(
     if let Some(endpoint) = listeners.iroh {
         endpoint.close().await;
     }
-    if let Some(remote) = remote {
-        remote.abort();
+    // Wait for the background work to end too, so nothing (such as the network
+    // port) is still held once this returns.
+    for task in remote.into_iter().chain([janitor, backups]) {
+        task.abort();
+        let _ = task.await;
     }
-    janitor.abort();
-    backups.abort();
     result
 }

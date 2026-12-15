@@ -227,7 +227,8 @@ If the coordinator's machine is lost, copy the newest backup to the new machine 
 pocketcloud-coordinator restore <backup file> --db pocketcloud.db
 ```
 
-then start the coordinator as usual. A backup holds the coordinator's key, so the cloud
+then start the coordinator as usual (restoring over an existing database needs `--force`; stop
+the coordinator first, and the old files are kept, renamed). A backup holds the coordinator's key, so the cloud
 address stays the same: with the public relays, devices find the new machine by themselves
 (with `--relay none`, run it at the same IP address and port). Files added after the backup
 was taken aren't in it; their devices set them aside in `orphaned/` for 7 days, so they can be

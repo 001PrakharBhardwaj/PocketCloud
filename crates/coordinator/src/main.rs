@@ -52,7 +52,7 @@ enum Command {
         out: PathBuf,
     },
     /// Rebuild the database and key from a backup (one a device kept, or one
-    /// written with `backup`).
+    /// written with `backup`). Stop the coordinator first.
     Restore {
         /// The backup file.
         backup: PathBuf,

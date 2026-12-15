@@ -12,7 +12,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
 use std::path::{Path, PathBuf};
 
-/// How many files named `name` a backup knows of.
+/// How many stored (not still uploading) files named `name` a backup knows of.
 async fn files_named(backup: &Path, name: &str) -> i64 {
     let mut conn = SqliteConnectOptions::new()
         .filename(backup)
@@ -20,7 +20,7 @@ async fn files_named(backup: &Path, name: &str) -> i64 {
         .connect()
         .await
         .unwrap();
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM files WHERE name = ?")
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM files WHERE name = ? AND state = 'available'")
         .bind(name)
         .fetch_one(&mut conn)
         .await
@@ -112,7 +112,13 @@ async fn only_real_changes_make_new_backups() {
 
     // Many heartbeats and backup checks: devices come and go, nothing else changes.
     tokio::time::sleep(BACKUP_CHECK * 10).await;
-    assert_eq!(held_names(&android), before, "no new backup without a change");
+    // (Pruning the oldest may finish in the meantime, so compare what's new.)
+    let later = held_names(&android);
+    assert!(
+        later.iter().all(|name| before.contains(name)),
+        "no new backup without a change: {later:?} after {before:?}"
+    );
+    assert_eq!(later[0], before[0]);
 
     // A real change: a new backup arrives.
     upload(&android, "this", None, "b.txt", 10).await;
@@ -294,6 +300,34 @@ async fn restoring_never_overwrites_without_being_told_to() {
     backup::restore(&backup.path, &db, &key, false).await.unwrap();
     let msg = err_text(backup::restore(&backup.path, &db, &key, false).await);
     assert!(msg.contains("--force"), "{msg}");
+    // Something written to the restored database, to find again in the kept copy.
+    let pool = pocketcloud_coordinator::open_db(db.to_str().unwrap())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE files SET name = 'renamed-before-replacing.txt'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // As a coordinator that crashed leaves it: the change is still only in the
+    // WAL, and nothing has the files open. (Copied while the pool is open,
+    // before anything merges the WAL; restore runs only once the coordinator
+    // has stopped.)
+    let crashed = tempfile::tempdir().unwrap();
+    for name in ["coordinator.db", "coordinator.db-wal", "coordinator.key"] {
+        std::fs::copy(target.path().join(name), crashed.path().join(name)).unwrap();
+    }
+    pool.close().await;
+    let db = crashed.path().join("coordinator.db");
+    let key = crashed.path().join("coordinator.key");
+    assert!(
+        crashed
+            .path()
+            .join("coordinator.db-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
     let restored = backup::restore(&backup.path, &db, &key, true).await.unwrap();
     assert_eq!(
         restored.replaced.len(),
@@ -303,6 +337,16 @@ async fn restoring_never_overwrites_without_being_told_to() {
     for aside in &restored.replaced {
         assert!(aside.exists());
     }
+    // The kept database is complete, recent changes included.
+    let kept = pocketcloud_coordinator::open_db(restored.replaced[0].to_str().unwrap())
+        .await
+        .unwrap();
+    let (name,): (String,) = sqlx::query_as("SELECT name FROM files")
+        .fetch_one(&kept)
+        .await
+        .unwrap();
+    assert_eq!(name, "renamed-before-replacing.txt");
+    kept.close().await;
 
     // Not a backup: refused, and nothing is touched.
     let elsewhere = tempfile::tempdir().unwrap();

@@ -313,3 +313,24 @@ async fn accounts_are_isolated() {
     let msg = err_text(r);
     assert!(msg.contains("not found"), "{msg}");
 }
+
+#[tokio::test]
+async fn a_stopped_device_is_offline_at_once_even_with_a_heartbeat_in_flight() {
+    let cloud = Cloud::start().await;
+    cloud.signup().await;
+    let mut android = cloud.device("android", "1GB").await;
+    let owner = cloud.owner().await;
+    for round in 0..20 {
+        // Stop at varying moments relative to the heartbeat.
+        tokio::time::sleep(std::time::Duration::from_millis((round * 37) % 150)).await;
+        android.stop().await.unwrap();
+        // Give a heartbeat that was already on its way time to land.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let list = devices(&owner).await;
+        assert!(
+            !list.iter().any(|d| d.name == "android" && d.online),
+            "round {round}: a late heartbeat brought the stopped device back online"
+        );
+        android.start().await;
+    }
+}

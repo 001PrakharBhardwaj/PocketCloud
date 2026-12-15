@@ -51,8 +51,9 @@ pub struct Backups {
 #[derive(Clone)]
 struct Latest {
     info: BackupInfo,
-    /// Fingerprint of what the snapshot holds, to tell whether anything changed since.
-    content: String,
+    /// Fingerprint of what the snapshot holds, table by table, to tell
+    /// whether (and where) anything changed since.
+    content: Vec<(String, String)>,
 }
 
 impl Backups {
@@ -78,15 +79,41 @@ impl Backups {
     /// Take a new snapshot if the database changed since the last one.
     /// Returns whether one was taken.
     pub async fn refresh(&self, pool: &SqlitePool) -> anyhow::Result<bool> {
-        let content = fingerprint(pool).await?;
-        if self.latest.lock().unwrap().as_ref().map(|l| &l.content) == Some(&content) {
+        let content = {
+            let mut conn = pool.acquire().await?;
+            fingerprint(&mut conn).await?
+        };
+        let changed: Vec<String> = {
+            let latest = self.latest.lock().unwrap();
+            let before = latest.as_ref().map(|l| l.content.as_slice()).unwrap_or(&[]);
+            content
+                .iter()
+                .filter(|table| !before.contains(table))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let same_tables =
+            self.latest.lock().unwrap().as_ref().map(|l| l.content.len()) == Some(content.len());
+        if changed.is_empty() && same_tables {
             return Ok(false);
         }
         tokio::fs::create_dir_all(&self.dir).await?;
         let tmp = self.dir.join(format!("{LATEST}.tmp"));
         let info = snapshot(pool, &self.key, &tmp).await?;
+        // What the snapshot holds, which can be newer than what was looked at
+        // a moment ago: changes keep landing while it's taken.
+        let content = {
+            let mut conn = SqliteConnectOptions::new()
+                .filename(&tmp)
+                .read_only(true)
+                .connect()
+                .await?;
+            let content = fingerprint(&mut conn).await;
+            conn.close().await?;
+            content?
+        };
         tokio::fs::rename(&tmp, self.latest_path()).await?;
-        tracing::info!(size = info.size, "took a backup of the coordinator's database");
+        tracing::info!(size = info.size, changed = %changed.join(", "), "took a backup of the coordinator's database");
         *self.latest.lock().unwrap() = Some(Latest { info, content });
         Ok(true)
     }
@@ -175,14 +202,17 @@ pub async fn restore(backup: &Path, db: &Path, key: &Path, force: bool) -> anyho
     }
     let mut replaced = Vec::new();
     let stamp = now_secs();
-    for path in existing
-        .iter()
-        .copied()
-        .chain(wal.exists().then_some(wal.as_path()))
-    {
+    let db_aside = PathBuf::from(format!("{}.replaced-{stamp}", db.display()));
+    for path in existing.iter().copied() {
         let aside = PathBuf::from(format!("{}.replaced-{stamp}", path.display()));
         std::fs::rename(path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
         replaced.push(aside);
+    }
+    // The database's write-ahead log holds its latest changes: it goes with
+    // the database, under the name SQLite looks for next to it.
+    if wal.exists() {
+        let aside = PathBuf::from(format!("{}-wal", db_aside.display()));
+        std::fs::rename(&wal, &aside).with_context(|| format!("moving {} aside", wal.display()))?;
     }
     let _ = std::fs::remove_file(format!("{}-shm", db.display()));
 
@@ -259,19 +289,19 @@ async fn open_file(path: &Path) -> anyhow::Result<SqliteConnection> {
 
 /// A fingerprint of everything a restore would bring back, ignoring presence
 /// and activity times.
-async fn fingerprint(pool: &SqlitePool) -> anyhow::Result<String> {
-    let mut hasher = blake3::Hasher::new();
+async fn fingerprint(conn: &mut SqliteConnection) -> anyhow::Result<Vec<(String, String)>> {
+    let mut tables_seen = Vec::new();
     let tables: Vec<(String,)> =
         sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?;
     for (table,) in tables {
-        if SKIPPED_TABLES.contains(&table.as_str()) {
+        if SKIPPED_TABLES.contains(&table.as_str()) || table == "pocketcloud_backup" {
             continue;
         }
         let columns: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info(?) ORDER BY cid")
             .bind(&table)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?;
         let columns: Vec<String> = columns
             .into_iter()
@@ -287,15 +317,15 @@ async fn fingerprint(pool: &SqlitePool) -> anyhow::Result<String> {
             columns.join(" || ',' || "),
             table.replace('"', "\"\"")
         );
-        hasher.update(table.as_bytes());
-        hasher.update(b"\n");
-        let rows: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(pool).await?;
+        let mut hasher = blake3::Hasher::new();
+        let rows: Vec<(String,)> = sqlx::query_as(&sql).fetch_all(&mut *conn).await?;
         for (row,) in rows {
             hasher.update(row.as_bytes());
             hasher.update(b"\n");
         }
+        tables_seen.push((table, hasher.finalize().to_hex().to_string()));
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(tables_seen)
 }
 
 async fn hash_file(path: &Path) -> anyhow::Result<(u64, String)> {
