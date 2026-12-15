@@ -101,6 +101,38 @@ pub(crate) async fn store<T: Serialize>(path: &Path, kept: &T) -> anyhow::Result
     Ok(())
 }
 
+/// [`store`], for small files, from code that can't wait.
+pub(crate) fn store_now<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    let dir = path.parent().expect("copies are in a folder");
+    std::fs::create_dir_all(dir)?;
+    restrict(dir, 0o700);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
+    restrict(&tmp, 0o600);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Sign-ins a gateway on this device may serve the copies to (see
+/// [`crate::gateway`]).
+pub fn sign_ins_path(home: &Home) -> PathBuf {
+    home.library_copies().join("sign-ins.json")
+}
+
+/// When the copies were last known to be current: when they were received,
+/// or when the coordinator last answered this device's storage node since.
+pub fn current_as_of(home: &Home, kept_at: i64) -> i64 {
+    let last_answer = read_contact(home).and_then(|c| c.last_answer);
+    last_answer.unwrap_or(0).max(kept_at)
+}
+
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    read(path)
+}
+
 /// Delete the copies (the device left the cloud).
 pub fn forget(home: &Home) {
     let _ = std::fs::remove_dir_all(home.library_copies());

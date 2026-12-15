@@ -15,6 +15,10 @@ const state = {
   view: "files",
   open: null,
   layout: localStorage.getItem("pc.layout") === "grid" ? "grid" : "list",
+  // Set while the coordinator can't be reached and the library shown is the
+  // copy kept on the device serving this page: when it was last known to be
+  // current (Unix seconds).
+  copyAsOf: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -53,6 +57,10 @@ async function api(method, path, body) {
     resp = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
   } catch {
     throw new ApiError(0, "Can't reach PocketCloud. Check that the device running it is on.");
+  }
+  if (method === "GET" && path === "/api/library" && resp.ok) {
+    const asOf = resp.headers.get("x-pocketcloud-copy");
+    state.copyAsOf = asOf ? Number(asOf) : null;
   }
   const text = await resp.text();
   let data = null;
@@ -171,8 +179,25 @@ function fileStatus(file) {
     case "deleting": return { text: "being deleted", level: "warn" };
   }
   if (file.moving_to) return { text: `moving to ${file.moving_to}`, level: "warn" };
+  // From the copy: whether the other devices are on can't be checked.
+  if (state.copyAsOf && !file.host_online) return { text: "not checked", level: "warn" };
   if (!file.host_online) return { text: `${file.host_device_name} is offline`, level: "warn" };
   return null;
+}
+
+/** Show whether the library is live or the copy kept on this device, and
+ * allow changes only when it's live. */
+function renderMode() {
+  const copy = state.copyAsOf !== null;
+  const banner = $("copy-banner");
+  banner.hidden = !copy;
+  if (copy) {
+    banner.textContent =
+      `Can't reach the coordinator, so this is your library as this device last saw it ` +
+      `(up to date as of ${ago(state.copyAsOf)}). Files on your other devices open if those ` +
+      `devices are on. Changes are paused until the coordinator is back.`;
+  }
+  for (const id of ["upload", "new-folder"]) $(id).disabled = copy;
 }
 
 // ---------- the library ----------
@@ -198,7 +223,7 @@ function renderFiles() {
   for (const f of folderPath(state.folder)) {
     crumbs.append(el("span", {}, "/"), el("button", { type: "button", onclick: () => go(f.id) }, f.name));
   }
-  if (state.folder) {
+  if (state.folder && state.copyAsOf === null) {
     crumbs.append(
       el("button", { type: "button", title: "Rename this folder", onclick: renameFolder }, "✎"),
       el("button", { type: "button", title: "Delete this folder", onclick: deleteFolder }, "🗑"),
@@ -250,6 +275,14 @@ function renderDevices() {
   for (const d of [...state.devices].sort(byName)) {
     const used = d.used_bytes + d.reserved_bytes;
     const percent = d.quota_bytes ? Math.min(100, (used / d.quota_bytes) * 100) : 0;
+    if (state.copyAsOf !== null) {
+      // From the copy: only who they are is known, not how they are.
+      list.append(el("li", { className: "device" },
+        el("h3", {}, el("span", { className: `dot${d.online ? " on" : ""}` }), d.name),
+        el("div", { className: "sub" }, `${d.platform} · ${d.online ? "this device" : "not checked"}`),
+      ));
+      continue;
+    }
     list.append(el("li", { className: "device" },
       el("h3", {}, el("span", { className: `dot${d.online ? " on" : ""}` }), d.name),
       el("div", { className: "sub" }, `${d.platform} · ${d.online ? "online" : `offline, last seen ${ago(d.last_seen)}`}`),
@@ -267,6 +300,7 @@ async function refresh() {
   state.devices = devices;
   // Previews are loaded with a media key; without one the icons stay.
   await mediaKey().catch(() => null);
+  renderMode();
   renderFiles();
   renderDevices();
 }
@@ -289,6 +323,8 @@ function showSignedIn(signedIn) {
 function forgetSignIn() {
   state.token = null;
   state.mediaKey = null;
+  state.copyAsOf = null;
+  $("copy-banner").hidden = true;
   localStorage.removeItem("pc.token");
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   showSignedIn(false);
@@ -310,8 +346,9 @@ async function openFile(id) {
   const download = $("viewer-download");
   download.removeAttribute("href");
   download.classList.toggle("disabled", !file.available);
-  for (const button of ["viewer-rename", "viewer-move", "viewer-delete"]) $(button).disabled = false;
-  $("viewer-relocate").disabled = !file.available;
+  const copy = state.copyAsOf !== null;
+  for (const button of ["viewer-rename", "viewer-move", "viewer-delete"]) $(button).disabled = copy;
+  $("viewer-relocate").disabled = copy || !file.available;
   dialog.showModal();
 
   if (!file.available) return;

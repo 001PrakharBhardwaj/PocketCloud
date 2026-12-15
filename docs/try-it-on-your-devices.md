@@ -156,6 +156,10 @@ laptop, checks it, and only then deletes the phone's copy.
   runs, and says how recent it is) and opens the files it stores itself
   (`./pocketcloud get`). Files on the laptop come back when the laptop does. The first
   command after the laptop goes away can wait about 15 seconds before it uses the copy.
+  The same goes for the web interface served on the phone itself (`./pocketcloud web` in a
+  second Termux session, then `http://127.0.0.1:8800` in the phone's browser), once you've
+  signed in there while the laptop was on. The iPhone uses the laptop's gateway, so it
+  needs the laptop.
 - If the laptop sleeps, the coordinator pauses with it. For testing, set the laptop to
   stay awake while plugged in.
 - While `serve` runs, the phone keeps backups of the laptop's coordinator (the newest

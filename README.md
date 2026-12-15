@@ -229,6 +229,16 @@ trying (for up to 10 seconds). Changes (uploads, deletes, moves, renames) wait f
 coordinator. The device's storage node notes when the coordinator stops answering, so commands
 don't keep waiting for it.
 
+The web interface does the same when its gateway runs on one of your devices (`pocketcloud
+web` next to `pocketcloud serve`, as the phone's app will): a banner says the coordinator
+can't be reached and how recent the library is, files on other devices say *not checked*,
+photos and files still open, and the buttons that change things are off until the
+coordinator is back. Only sign-ins the coordinator confirmed, while it could be reached,
+belong to that device's account get this view; the gateway remembers them by a hash, and
+forgets one as soon as you sign out there. Nobody can sign in while the coordinator is off,
+since the password can't be checked. The iPhone opens the laptop's gateway, so while the laptop
+is off it has nothing to connect to.
+
 ### Backups of the coordinator
 
 The coordinator holds the library: which files exist, where they are, and which devices
@@ -263,6 +273,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 - A device serves or accepts a file only with a ticket the coordinator issued **for that device, that file and the device presenting it**: a stolen ticket is useless from anywhere else. Tickets expire (10 minutes for downloads, 1 hour for uploads).
 - Previews are made and kept by the device that stores the photo, never by the coordinator. A device serves them only with a preview ticket the coordinator issued for that device and the device asking (30 minutes); the gateway shows them to a browser only after the coordinator confirms that sign-in owns the file.
 - Uploads and downloads are both checked against the file's BLAKE3 hash.
+- While the coordinator is off, a gateway shows a device's copies only to sign-ins the coordinator confirmed earlier belong to that device's account (remembered by hash for 30 days, forgotten at sign-out or as soon as the coordinator refuses them), and only for reading.
 - While the coordinator is off, a device reads from another with a read pass instead of a ticket: signed with its own key, for the one connection it makes (a pass that leaks is useless to anyone else), lasting a day, and for reading only. The storing device accepts it only from a device in its copy of your devices, and only for files its copy of the library says it stores. A device removed from the cloud drops out of the other devices' copies within seconds (while the coordinator is up), and forgets its own copies. A device that is lost while the coordinator is off can still read until the coordinator is back and you remove it.
 - Backups of the coordinator go only to the owner's devices (the owner's own machine runs the coordinator, so this is the same trust). They hold password hashes, never passwords, and the coordinator's key: anyone with a backup could run a coordinator that devices accept, so they're readable by the device's user only. Keep them private, like the key itself.
 - **Not yet:** encryption at rest (Phase 4). The coordinator's optional plain HTTP listener is unencrypted: keep it on `127.0.0.1` (the default) or a network you trust.
@@ -274,7 +285,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off done for the command line (web interface next) |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off done |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

@@ -100,6 +100,8 @@ button:disabled { opacity: .5; cursor: default; }
 .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sub { font-size: 13px; color: var(--muted); }
 .row.unavailable .name { color: var(--muted); }
+.banner { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; font-size: 14px; background: #fef3c7; color: #78350f; }
+@media (prefers-color-scheme: dark) { .banner { background: #422006; color: #fde68a; } }
 .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); white-space: nowrap; }
 .badge.warn { color: #b45309; }
 .badge.bad { color: var(--danger); }

@@ -4,6 +4,7 @@
 use pocketcloud::commands;
 use pocketcloud::config::Home;
 use pocketcloud::copies;
+use pocketcloud::gateway;
 use pocketcloud::transport::{self, Grant, ReadPass, RequestKind, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
@@ -542,4 +543,269 @@ async fn devices_note_whether_the_coordinator_answers() {
         async move { noted }
     })
     .await;
+}
+
+async fn status_and_error(resp: reqwest::Response) -> (reqwest::StatusCode, String) {
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    (status, body["error"].as_str().unwrap_or_default().to_string())
+}
+
+fn sign_ins_remembered(dev: &Device) -> usize {
+    std::fs::read(copies::sign_ins_path(&dev.home))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<std::collections::HashMap<String, i64>>(&b).ok())
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_browser_keeps_browsing_while_the_coordinator_is_off() {
+    use reqwest::header::{CONTENT_TYPE, RANGE};
+    use reqwest::{Method, StatusCode};
+    let cloud = Cloud::start().await;
+    cloud.signup().await;
+    // The gateway runs on the laptop (as the phone's app does on the phone).
+    let laptop = cloud.device("laptop", "1GB").await;
+    let mut phone = cloud.device("phone", "1GB").await;
+    let picture = {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("cat.png");
+        image::RgbImage::from_pixel(64, 48, image::Rgb([40, 120, 200]))
+            .save(&path)
+            .unwrap();
+        commands::put(&laptop.home, path, "phone".into(), None, None)
+            .await
+            .unwrap();
+        file_named(&laptop.client(), "cat.png").await
+    };
+    let notes = upload(&laptop, "this", None, "notes.txt", 5000).await;
+
+    let mut browser = Browser::open(&laptop).await;
+    browser.sign_in().await;
+    let live = browser.request(Method::GET, "/api/library").send().await.unwrap();
+    assert!(
+        live.headers().get(gateway::COPY_HEADER).is_none(),
+        "live, not a copy"
+    );
+    // The gateway checks that this sign-in is of the laptop's account, and remembers it.
+    wait_for("the sign-in to be remembered", || {
+        let n = sign_ins_remembered(&laptop);
+        async move { (n == 1).then_some(()) }
+    })
+    .await;
+    // Another account's sign-in, used here too: never remembered.
+    let mut stranger = Browser::open(&laptop).await;
+    let resp = stranger
+        .request(Method::POST, "/api/signup")
+        .json(&serde_json::json!({ "email": "other@example.com", "password": "another-password" }))
+        .send()
+        .await
+        .unwrap();
+    stranger.token = Some(resp.json::<TokenResponse>().await.unwrap().token);
+    let _: Library = stranger.get_json("/api/library").await;
+    let _: Vec<DeviceInfo> = stranger.get_json("/api/devices").await;
+    copy_where(&laptop, "hold both files", |lib| {
+        lib.files
+            .iter()
+            .filter(|f| f.state == FileState::Available)
+            .count()
+            == 2
+    })
+    .await;
+    wait_for("both devices in the laptop's copy", || {
+        let peers = peers_copy(&laptop).filter(|p| p.devices.len() == 2);
+        async move { peers }
+    })
+    .await;
+    assert_eq!(sign_ins_remembered(&laptop), 1, "only the laptop's own account");
+
+    let address = cloud.address();
+    let dir = cloud.shut_down().await;
+
+    // The library, devices and file details come from the laptop's copies
+    // (after the usual wait for the coordinator, this once).
+    let resp = browser.request(Method::GET, "/api/library").send().await.unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let as_of: i64 = resp.headers()[gateway::COPY_HEADER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(now_secs() - as_of < 60, "current as of a moment ago");
+    let library: Library = resp.json().await.unwrap();
+    let shown = |id: &str| library.files.iter().find(|f| f.id == id).unwrap().clone();
+    assert!(shown(&notes.id).host_online, "this device's own files");
+    assert!(!shown(&picture.id).host_online, "can't be checked");
+    assert!(shown(&picture.id).available, "but can be tried");
+    let devices: Vec<DeviceInfo> = browser.get_json("/api/devices").await;
+    let online: Vec<&str> = devices
+        .iter()
+        .filter(|d| d.online)
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!((devices.len(), online), (2, vec!["laptop"]));
+    let file: FileInfo = browser.get_json(&format!("/api/files/{}", picture.id)).await;
+    assert_eq!(file.blake3, picture.blake3);
+    // Once the coordinator didn't answer, the next requests don't wait for it.
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    // Files open from the devices that store them: whole, in ranges, and previews.
+    let key = browser.media_key().await;
+    let content = |id: &str, k: &str| format!("/files/{id}/content?k={k}");
+    let bytes = browser
+        .http
+        .get(browser.url(&content(&picture.id, &key)))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(
+        bytes.as_ref(),
+        std::fs::read(phone.blob_path(&picture.id)).unwrap()
+    );
+    let part = browser
+        .http
+        .get(browser.url(&content(&notes.id, &key)))
+        .header(RANGE, "bytes=10-19")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+    let stored = std::fs::read(laptop.blob_path(&notes.id)).unwrap();
+    assert_eq!(part.bytes().await.unwrap().as_ref(), &stored[10..20]);
+    let preview = browser
+        .http
+        .get(browser.url(&format!("/files/{}/preview?k={key}", picture.id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(preview.headers()[CONTENT_TYPE], "image/jpeg");
+
+    // Nothing changes, and nobody signs in, until the coordinator is back.
+    let (status, msg) = status_and_error(
+        browser
+            .request(Method::POST, "/api/folders")
+            .json(&serde_json::json!({ "name": "Trips" }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(msg.contains("nothing can be changed right now"), "{msg}");
+    let devices_now: Vec<DeviceInfo> = browser.get_json("/api/devices").await;
+    let laptop_info = devices_now.iter().find(|d| d.name == "laptop").unwrap();
+    let (status, msg) =
+        status_and_error(browser.upload("new.txt", laptop_info, b"hello".to_vec()).await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(msg.contains("nothing can be uploaded"), "{msg}");
+    let (status, msg) = status_and_error(
+        Browser::open(&laptop)
+            .await
+            .request(Method::POST, "/api/login")
+            .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(msg.contains("can't sign in"), "{msg}");
+    let (status, msg) = status_and_error(
+        browser
+            .request(Method::GET, "/api/sessions")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(msg.contains("can't be shown right now"), "{msg}");
+
+    // Only sign-ins confirmed to be of this device's account see the copy.
+    for token in [stranger.token.clone(), None, Some("made-up".to_string())] {
+        stranger.token = token;
+        let (status, msg) = status_and_error(
+            stranger
+                .request(Method::GET, "/api/library")
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(msg.contains("hasn't been checked on this device"), "{msg}");
+    }
+    stranger.token = None;
+    let resp = stranger
+        .request(Method::POST, "/gateway/media-key")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // A gateway that restarts still knows the sign-in.
+    let mut again = Browser::open(&laptop).await;
+    again.token = browser.token.clone();
+    let _: Library = again.get_json("/api/library").await;
+
+    // A device that's off is said to be unreachable, without a long wait.
+    phone.stop().await.unwrap();
+    let started = std::time::Instant::now();
+    let other_key = again.media_key().await;
+    let (status, msg) = status_and_error(
+        again
+            .http
+            .get(again.url(&content(&picture.id, &other_key)))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(msg.contains("'phone', which can't be reached right now"), "{msg}");
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "took {:?}",
+        started.elapsed()
+    );
+
+    // Signing out here forgets the sign-in at once.
+    let _ = browser.request(Method::POST, "/api/logout").send().await.unwrap();
+    assert_eq!(sign_ins_remembered(&laptop), 0);
+    let (status, _) =
+        status_and_error(again.request(Method::GET, "/api/library").send().await.unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The coordinator is back: live answers again.
+    let _cloud = Cloud::start_in(dir, test_settings(), Some(address)).await;
+    let mut back = Browser::open(&laptop).await;
+    wait_up_to(
+        Duration::from_secs(40),
+        "the gateway to reach the coordinator again",
+        || {
+            let attempt = back
+                .request(Method::POST, "/api/login")
+                .json(&serde_json::json!({ "email": EMAIL, "password": PASSWORD }))
+                .send();
+            async move { attempt.await.ok().filter(|r| r.status() == StatusCode::OK) }
+        },
+    )
+    .await
+    .json::<TokenResponse>()
+    .await
+    .map(|t| back.token = Some(t.token))
+    .unwrap();
+    let live = back.request(Method::GET, "/api/library").send().await.unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    assert!(live.headers().get(gateway::COPY_HEADER).is_none());
 }

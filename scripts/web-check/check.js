@@ -164,9 +164,52 @@ async function main() {
   assert.equal(await page.evaluate(() => window.hacked), undefined);
   assert.equal(await page.locator("#listing img").count(), 0);
 
+  step("The coordinator stops: the library is still there, read-only");
+  await page.click("#upload");
+  await page.setInputFiles("#upload-files", path.join(work, "sunset.png"));
+  await page.locator("#upload-targets .target", { hasText: "android" }).locator("input").check();
+  await page.click("#upload-form button[type=submit]");
+  await page.locator("#uploader").waitFor({ state: "hidden" });
+  await row("sunset.png").waitFor();
+  // The laptop's storage node keeps a copy of the library: wait until it holds the photo.
+  const copy = path.join(work, "laptop", "library", "library.json");
+  const inCopy = () => {
+    try {
+      return JSON.parse(fs.readFileSync(copy, "utf8")).copy.library.files
+        .some((f) => f.name === "sunset.png" && f.state === "available");
+    } catch { return false; }
+  };
+  for (let i = 0; i < 100 && !inCopy(); i++) await page.waitForTimeout(100);
+  assert.ok(inCopy(), "the laptop's copy of the library holds the photo");
+  process.kill(Number(process.env.PC_COORDINATOR_PID), "SIGTERM");
+  // The page checks again whenever it comes back into view (the first try waits for the coordinator).
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.locator("#copy-banner").waitFor({ state: "visible", timeout: 60000 });
+  assert.match(await page.textContent("#copy-banner"), /Can't reach the coordinator.*Changes are paused/);
+  assert.ok(await page.isDisabled("#upload"), "uploads wait for the coordinator");
+  assert.ok(await page.isDisabled("#new-folder"));
+  assert.match(await row("sunset.png").textContent(), /not checked/);
+  await row("sunset.png").click();
+  await page.waitForFunction(() => {
+    const i = document.querySelector("#viewer-media img");
+    return i && i.complete && i.naturalWidth > 0;
+  }, null, { timeout: 30000 });
+  assert.ok(await page.isDisabled("#viewer-delete"), "nothing can be deleted");
+  assert.ok(await page.isDisabled("#viewer-rename"));
+  await shot("7-coordinator-off-viewer");
+  await page.click("#viewer .close");
+  await shot("6-coordinator-off");
+  await page.click(".tab[data-view=devices]");
+  assert.match(await page.textContent("#device-list"), /this device/);
+  assert.match(await page.textContent("#device-list"), /not checked/);
+  await page.click(".tab[data-view=files]");
+
   step("Sign out");
   await page.click("#sign-out");
   await page.locator("#sign-in").waitFor();
+  // Signed out on this device; the coordinator can't be told, and the browser logs that.
+  assert.deepEqual(problems, ["console: Failed to load resource: the server responded with a status of 503 (Service Unavailable)"]);
+  problems.length = 0;
   assert.equal(await page.evaluate(() => localStorage.getItem("pc.token")), null);
   await page.reload();
   await page.locator("#sign-in").waitFor();

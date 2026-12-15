@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Drives the web interface in a real browser (Chromium, via Playwright):
 # sign in, make a folder, upload to a chosen device, view, rename, move,
-# store elsewhere, delete, sign out. Screenshots go to .web-check/.
+# store elsewhere, delete, carry on while the coordinator is off, sign out.
+# Screenshots go to .web-check/.
 #
 # Needs Node.js and Playwright with Chromium:
 #   npm install --prefix scripts/web-check && npx --prefix scripts/web-check playwright install chromium
@@ -28,6 +29,8 @@ rm -rf "$CHECK" && mkdir -p "$CHECK"
 "$BIN/pocketcloud-coordinator" --db "$CHECK/coordinator.db" --relay none --bind 127.0.0.1:0 \
   --listen 127.0.0.1:8091 >"$CHECK/coordinator.log" 2>&1 &
 PIDS+=($!)
+# The check stops the coordinator near the end, to see the page carry on without it.
+export PC_COORDINATOR_PID=$!
 for _ in $(seq 50); do curl -sf http://127.0.0.1:8091/health >/dev/null && break; sleep 0.1; done
 SERVER=$(grep -o 'pocketcloud://[^ ]*' "$CHECK/coordinator.log" | head -1)
 

@@ -20,12 +20,23 @@
 //! for a media key (`POST /gateway/media-key`) and adds `?k=…` to file links.
 //! A key works for an hour and only for the sign-in that asked for it.
 //!
+//! While the coordinator can't be reached, a gateway on one of the cloud's
+//! devices answers from that device's copies ([`crate::copies`]): the library,
+//! the devices and file details (marked with an `x-pocketcloud-copy` header
+//! holding when they were last known to be current), and file contents and
+//! previews read from the storing device with a read pass. Only sign-ins the
+//! coordinator confirmed belong to this device's account are served so; it
+//! remembers them by hash (`library/sign-ins.json`). Nothing can be changed,
+//! and nobody can sign in, until the coordinator is back.
+//!
 //! Plain HTTP: keep the gateway on 127.0.0.1 (the default), a home network you
 //! trust, or a private network such as Tailscale.
 
 use crate::api::Coordinator;
+use crate::commands::unreachable;
 use crate::config::{Config, Home};
-use crate::transport::{self, IncomingFile, TransferError};
+use crate::copies;
+use crate::transport::{self, Grant, IncomingFile, ReadPass, TransferError};
 use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
@@ -62,6 +73,22 @@ const PREVIEW_CACHE_DAYS: u64 = 30;
 const PREVIEW_TICKET_MARGIN: Duration = Duration::from_secs(120);
 /// How long to wait for a storage device when fetching a preview.
 const PREVIEW_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for a storage device whose presence can't be checked
+/// (the coordinator is unreachable).
+const DEVICE_PATIENCE: Duration = Duration::from_secs(10);
+/// How long to wait for a coordinator that was unreachable a moment ago.
+const QUICK_PATIENCE: Duration = Duration::from_secs(3);
+/// After the coordinator didn't answer, requests in the next few seconds are
+/// answered from the copies at once; after that, the next one tries it again.
+const SILENCE_HOLD: Duration = Duration::from_secs(5);
+/// A remembered sign-in is trusted while the coordinator is unreachable if
+/// it confirmed it this recently (sign-ins expire after 30 days unused).
+const SIGN_IN_TRUST_SECS: i64 = 30 * 24 * 3600;
+/// A remembered sign-in is confirmed again once this old.
+const SIGN_IN_RECHECK_SECS: i64 = 24 * 3600;
+/// Header on answers made from this device's copies: when they were last
+/// known to be current (Unix seconds).
+pub const COPY_HEADER: &str = "x-pocketcloud-copy";
 
 pub struct Gateway {
     coordinator: Coordinator,
@@ -77,6 +104,29 @@ pub struct Gateway {
     preview_tickets: Mutex<HashMap<(String, String), (PreviewTicket, Instant)>>,
     /// Open connections to storage devices, by node id, reused for previews.
     connections: Mutex<HashMap<String, iroh::endpoint::Connection>>,
+    /// For answering while the coordinator is unreachable; only on a device
+    /// of the cloud.
+    offline: Option<Offline>,
+    /// When the coordinator last failed to answer, while it hasn't since.
+    silent_since: Mutex<Option<Instant>>,
+}
+
+/// What a gateway on one of the cloud's devices needs to answer while the
+/// coordinator is unreachable.
+struct Offline {
+    home: Home,
+    /// This device's id: its account's copies are the ones kept here.
+    device_id: String,
+    /// This device's key, to give the gateway read passes.
+    key: iroh::SecretKey,
+    /// Sign-ins (BLAKE3 of the token) this gateway had the coordinator
+    /// check, with when, whatever the answer (so it isn't asked again for a
+    /// while). Whether a sign-in is trusted is read from the file every
+    /// time: another gateway on this device may have signed it out.
+    checked: Mutex<HashMap<String, i64>>,
+    /// Being confirmed right now.
+    checking: Mutex<std::collections::HashSet<String>>,
+    pass: Mutex<Option<ReadPass>>,
 }
 
 impl Gateway {
@@ -96,6 +146,17 @@ impl Gateway {
             Duration::from_secs(PREVIEW_CACHE_DAYS * 24 * 3600),
         )
         .await;
+        let offline = match &config.device {
+            Some(device) if device.node_key.is_some() => Some(Offline {
+                home: home.clone(),
+                device_id: device.id.clone(),
+                key: transport::device_key(device)?,
+                checked: Mutex::new(HashMap::new()),
+                checking: Mutex::new(Default::default()),
+                pass: Mutex::new(None),
+            }),
+            _ => None,
+        };
         Ok(Arc::new(Self {
             coordinator: Coordinator::new(&config.server, None),
             endpoint: transport::client_endpoint(&config.network).await?,
@@ -104,6 +165,8 @@ impl Gateway {
             preview_cache,
             preview_tickets: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
+            offline,
+            silent_since: Mutex::new(None),
         }))
     }
 
@@ -137,7 +200,115 @@ impl Gateway {
             .and_then(|v| v.to_str().ok())
             .map(|ua| format!("web browser: {ua}"))
             .unwrap_or_else(|| "web browser".into());
-        Ok(self.coordinator.with_token(token).with_agent(agent))
+        let api = self.coordinator.with_token(token).with_agent(agent);
+        Ok(match self.coordinator_seems_off() {
+            true => api.with_patience(QUICK_PATIENCE),
+            false => api,
+        })
+    }
+
+    /// The coordinator didn't answer a moment ago (here, or to this device's
+    /// storage node): don't wait long for it.
+    fn coordinator_seems_off(&self) -> bool {
+        if self.silent_since.lock().unwrap().is_some() {
+            return true;
+        }
+        self.offline.as_ref().is_some_and(|o| {
+            copies::read_contact(&o.home).is_some_and(|c| c.recently_unreachable(now_secs()))
+        })
+    }
+
+    /// Whether to skip asking the coordinator and answer from the copies at
+    /// once: it didn't answer just now (and copies can be used).
+    fn hold_off(&self) -> bool {
+        self.offline.is_some()
+            && self
+                .silent_since
+                .lock()
+                .unwrap()
+                .is_some_and(|since| since.elapsed() < SILENCE_HOLD)
+    }
+
+    /// The coordinator answered, or didn't.
+    fn heard(&self, answered: bool) {
+        let mut since = self.silent_since.lock().unwrap();
+        *since = (!answered).then(Instant::now);
+    }
+
+    /// Learn from how the coordinator answered a request made with `token`.
+    fn note_answer(self: &Arc<Self>, token: Option<&str>, status: u16) {
+        self.heard(true);
+        let (Some(offline), Some(token)) = (&self.offline, token) else {
+            return;
+        };
+        if status == 401 {
+            offline.forget(token);
+        } else if (200..300).contains(&status) {
+            self.confirm_later(token);
+        }
+    }
+
+    /// Check in the background whether `token` is a sign-in of this device's
+    /// account, unless that was confirmed recently.
+    fn confirm_later(self: &Arc<Self>, token: &str) {
+        let Some(offline) = &self.offline else { return };
+        let hash = token_hash(token);
+        let recent = offline
+            .checked
+            .lock()
+            .unwrap()
+            .get(&hash)
+            .is_some_and(|at| now_secs() - at < SIGN_IN_RECHECK_SECS);
+        if recent || !offline.checking.lock().unwrap().insert(hash.clone()) {
+            return;
+        }
+        let gw = self.clone();
+        let token = token.to_string();
+        tokio::spawn(async move {
+            let api = gw.coordinator.with_token(Some(token.clone()));
+            if let Ok(devices) = api.get::<Vec<DeviceInfo>>("/api/devices").await {
+                gw.confirm(&token, &devices);
+                if let Some(offline) = &gw.offline {
+                    offline.checked.lock().unwrap().insert(hash.clone(), now_secs());
+                }
+            }
+            if let Some(offline) = &gw.offline {
+                offline.checking.lock().unwrap().remove(&hash);
+            }
+        });
+    }
+
+    /// `devices` is what the coordinator lists for `token`: remember the
+    /// sign-in if this device is among them.
+    fn confirm(&self, token: &str, devices: &[DeviceInfo]) {
+        let Some(offline) = &self.offline else { return };
+        if devices.iter().any(|d| d.id == offline.device_id) {
+            offline.remember(token);
+        }
+    }
+
+    /// The sign-in `token` may see this device's copies while the coordinator
+    /// can't be reached. Says why not otherwise.
+    fn copies_for(&self, token: Option<&str>) -> Result<&Offline, Failure> {
+        let Some(offline) = &self.offline else {
+            return Err(Failure(
+                StatusCode::BAD_GATEWAY,
+                "Can't reach the coordinator, and this computer isn't one of your cloud's devices, \
+                 so it has no copy of your library to show meanwhile."
+                    .into(),
+            ));
+        };
+        let trusted = token.is_some_and(|t| offline.trusts(t));
+        if !trusted {
+            return Err(Failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Can't reach the coordinator, and this sign-in hasn't been checked on this device \
+                 yet, so the copy of your library kept here can't be shown. Try again once the \
+                 coordinator is back."
+                    .into(),
+            ));
+        }
+        Ok(offline)
     }
 
     /// The browser's sign-in token: from the media key if there is one, else
@@ -159,6 +330,124 @@ impl Gateway {
             )),
         }
     }
+}
+
+fn token_hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+fn read_sign_ins(home: &Home) -> HashMap<String, i64> {
+    copies::read_json(&copies::sign_ins_path(home)).unwrap_or_default()
+}
+
+impl Offline {
+    fn trusts(&self, token: &str) -> bool {
+        read_sign_ins(&self.home)
+            .get(&token_hash(token))
+            .is_some_and(|at| now_secs() - at < SIGN_IN_TRUST_SECS)
+    }
+
+    fn remember(&self, token: &str) {
+        let hash = token_hash(token);
+        let now = now_secs();
+        self.checked.lock().unwrap().insert(hash.clone(), now);
+        let mut sign_ins = read_sign_ins(&self.home);
+        sign_ins.retain(|_, at| now - *at < SIGN_IN_TRUST_SECS);
+        sign_ins.insert(hash, now);
+        self.save(&sign_ins);
+    }
+
+    /// Signed out, or no longer accepted: never served from the copies again.
+    fn forget(&self, token: &str) {
+        let hash = token_hash(token);
+        self.checked.lock().unwrap().remove(&hash);
+        let mut sign_ins = read_sign_ins(&self.home);
+        if sign_ins.remove(&hash).is_some() {
+            self.save(&sign_ins);
+        }
+    }
+
+    fn save(&self, sign_ins: &HashMap<String, i64>) {
+        if let Err(e) = copies::store_now(&copies::sign_ins_path(&self.home), sign_ins) {
+            tracing::warn!("couldn't keep the list of sign-ins checked here: {e:#}");
+        }
+    }
+
+    /// A pass for the gateway's endpoint, from this device (renewed in time).
+    fn pass(&self, holder: iroh::EndpointId) -> ReadPass {
+        let mut pass = self.pass.lock().unwrap();
+        let now = now_secs();
+        match &*pass {
+            Some(p) if p.holder == holder.to_string() && p.expires_at - now > 3600 => p.clone(),
+            _ => {
+                let fresh = ReadPass::issue(&self.key, holder, now);
+                *pass = Some(fresh.clone());
+                fresh
+            }
+        }
+    }
+
+    /// The library as this device last saw it, and since when that's current.
+    /// Files on this device show as online; whether others are can't be told.
+    fn library(&self) -> Result<(Library, i64), Failure> {
+        let kept = copies::read_library(&self.home).ok_or_else(no_copy)?;
+        let as_of = copies::current_as_of(&self.home, kept.kept_at);
+        let mut library = kept.copy.library;
+        for file in &mut library.files {
+            file.host_online = file.host_device_id == self.device_id;
+            file.available = file.state == FileState::Available;
+        }
+        Ok((library, as_of))
+    }
+
+    /// The account's devices as this device last saw them.
+    fn devices(&self) -> Result<(Vec<DeviceInfo>, i64), Failure> {
+        let kept = copies::read_peers(&self.home).ok_or_else(no_copy)?;
+        let as_of = copies::current_as_of(&self.home, kept.kept_at);
+        let devices = kept
+            .copy
+            .devices
+            .into_iter()
+            .map(|d| DeviceInfo {
+                online: d.id == self.device_id,
+                id: d.id,
+                name: d.name,
+                platform: d.platform,
+                last_seen: 0,
+                node_id: d.node_id,
+                quota_bytes: 0,
+                used_bytes: 0,
+                reserved_bytes: 0,
+                free_bytes: 0,
+            })
+            .collect();
+        Ok((devices, as_of))
+    }
+
+    /// Where the device `device_id` was last known to be: (node id, address, name).
+    fn address_of(&self, device_id: &str) -> Option<(String, String, String)> {
+        let kept = copies::read_peers(&self.home)?;
+        let device = kept.copy.devices.into_iter().find(|d| d.id == device_id)?;
+        Some((device.node_id?, device.node_addr, device.name))
+    }
+}
+
+fn no_copy() -> Failure {
+    Failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Can't reach the coordinator, and this device has no copy of your library yet (it keeps \
+         one while its storage node runs and the coordinator can be reached)."
+            .into(),
+    )
+}
+
+/// An answer made from this device's copies, current as of `as_of`.
+fn from_copy<T: serde::Serialize>(value: &T, as_of: i64) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(COPY_HEADER, HeaderValue::from(as_of));
+    response
 }
 
 /// Serve the gateway on `listener` until `shutdown` completes.
@@ -270,14 +559,183 @@ async fn forward(State(gw): State<Arc<Gateway>>, request: Request) -> Result<Res
     let body = (!body.is_empty()).then(|| body.to_vec());
     let method = Method::from_bytes(parts.method.as_str().as_bytes())
         .map_err(|_| Failure(StatusCode::METHOD_NOT_ALLOWED, "unsupported method".into()))?;
+    let token = bearer(&parts.headers);
+    let bare = path.split('?').next().unwrap_or_default().to_string();
+    // Signed out here, whether or not the coordinator hears of it now.
+    if bare == "/api/logout" {
+        if let (Some(offline), Some(token)) = (&gw.offline, &token) {
+            offline.forget(token);
+        }
+    }
+    if gw.hold_off() {
+        return gw.answer_from_copy(&method, &bare, token.as_deref());
+    }
     let api = gw.acting_for(&parts.headers, None)?;
-    let (status, answer) = api.forward(method, &path, body).await?;
-    Ok((
-        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-        [(CONTENT_TYPE, "application/json")],
-        answer,
+    match api.forward(method.clone(), &path, body).await {
+        Ok((status, answer)) => {
+            match bare.as_str() {
+                // Nothing to learn about a sign-in that just ended.
+                "/api/logout" => gw.heard(true),
+                _ => gw.note_answer(token.as_deref(), status),
+            }
+            Ok((
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                [(CONTENT_TYPE, "application/json")],
+                answer,
+            )
+                .into_response())
+        }
+        Err(e) => {
+            gw.heard(false);
+            tracing::debug!("the coordinator didn't answer: {e:#}");
+            gw.answer_from_copy(&method, &bare, token.as_deref())
+        }
+    }
+}
+
+impl Gateway {
+    /// Answer an API request from this device's copies (the coordinator
+    /// can't be reached): only reading the library and devices.
+    fn answer_from_copy(
+        &self,
+        method: &Method,
+        path: &str,
+        token: Option<&str>,
+    ) -> Result<Response, Failure> {
+        let paused = |what: &str| {
+            Failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Can't reach the coordinator, so {what}"),
+            )
+        };
+        if path == "/api/login" || path == "/api/signup" {
+            return Err(paused("you can't sign in right now: try again once it's back."));
+        }
+        if method != Method::GET {
+            return Err(paused(
+                "nothing can be changed right now: try again once it's back.",
+            ));
+        }
+        let offline = self.copies_for(token)?;
+        match path {
+            "/api/library" => {
+                let (library, as_of) = offline.library()?;
+                Ok(from_copy(&library, as_of))
+            }
+            "/api/files" => {
+                let (library, as_of) = offline.library()?;
+                Ok(from_copy(&library.files, as_of))
+            }
+            "/api/devices" => {
+                let (devices, as_of) = offline.devices()?;
+                Ok(from_copy(&devices, as_of))
+            }
+            _ => match path.strip_prefix("/api/files/").filter(|id| !id.contains('/')) {
+                Some(id) => {
+                    let (library, as_of) = offline.library()?;
+                    let file = library
+                        .files
+                        .iter()
+                        .find(|f| f.id == id)
+                        .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "file not found".into()))?;
+                    Ok(from_copy(file, as_of))
+                }
+                None => Err(paused("this can't be shown right now: try again once it's back.")),
+            },
+        }
+    }
+
+    /// The file `id` as the sign-in `token` sees it: from the coordinator, or
+    /// while it can't be reached, from this device's copy. Says which (`true`: live).
+    async fn file_for(
+        &self,
+        api: &Coordinator,
+        token: Option<&str>,
+        id: &str,
+    ) -> Result<(FileInfo, bool), Failure> {
+        if !self.hold_off() {
+            match api.get::<FileInfo>(&format!("/api/files/{id}")).await {
+                Ok(file) => {
+                    self.heard(true);
+                    return Ok((file, true));
+                }
+                Err(e) if unreachable(&e) => self.heard(false),
+                Err(e) => {
+                    self.heard(true);
+                    if let (Some(401), Some(offline), Some(token)) =
+                        (crate::api::failure_status(&e), &self.offline, token)
+                    {
+                        offline.forget(token);
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        let offline = self.copies_for(token)?;
+        let (library, _) = offline.library()?;
+        let file = library
+            .files
+            .into_iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| Failure(StatusCode::NOT_FOUND, "file not found".into()))?;
+        Ok((file, false))
+    }
+
+    /// Where the device storing `file` was last known to be, from the copies.
+    fn storing_device(&self, file: &FileInfo) -> Result<(&Offline, String, String, String), Failure> {
+        let offline = self
+            .offline
+            .as_ref()
+            .ok_or_else(|| Failure(StatusCode::BAD_GATEWAY, "Can't reach the coordinator.".into()))?;
+        let (node_id, node_addr, name) = offline.address_of(&file.host_device_id).ok_or_else(|| {
+            Failure(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "'{}' is stored on '{}', which this device doesn't know how to reach.",
+                    file.name, file.host_device_name
+                ),
+            )
+        })?;
+        Ok((offline, node_id, node_addr, name))
+    }
+
+    /// Open `file` from `start` on the device that stores it, with this
+    /// device's pass (the coordinator can't be reached).
+    async fn open_with_pass(&self, file: &FileInfo, start: u64) -> Result<IncomingFile, Failure> {
+        let (offline, node_id, node_addr, name) = self.storing_device(file)?;
+        let pass = offline.pass(self.endpoint.id());
+        let opened = tokio::time::timeout(
+            DEVICE_PATIENCE,
+            transport::open_download(
+                &self.endpoint,
+                &node_id,
+                &node_addr,
+                &file.id,
+                Grant::Pass(pass),
+                start,
+            ),
+        )
+        .await;
+        match opened {
+            Ok(Ok(incoming)) => Ok(incoming),
+            Ok(Err(TransferError::Refused { status, message })) => Err(Failure(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                message,
+            )),
+            Ok(Err(_)) | Err(_) => Err(unreachable_device(file, &name)),
+        }
+    }
+}
+
+/// A storing device that didn't answer, while its presence can't be checked.
+fn unreachable_device(file: &FileInfo, device: &str) -> Failure {
+    Failure(
+        StatusCode::BAD_GATEWAY,
+        format!(
+            "'{}' is stored on '{device}', which can't be reached right now. It may be off or asleep.",
+            file.name
+        ),
     )
-        .into_response())
 }
 
 /// A key that lets file links work for an hour with the caller's sign-in.
@@ -286,8 +744,30 @@ async fn media_key(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, Failure> {
     let token = bearer(&headers).ok_or_else(|| Failure(StatusCode::UNAUTHORIZED, "sign in first".into()))?;
-    // Only for a sign-in the coordinator accepts.
-    let _: Vec<DeviceInfo> = gw.acting_for(&headers, None)?.get("/api/devices").await?;
+    // Only for a sign-in the coordinator accepts (or, while it can't be
+    // reached, one it confirmed is of this device's account).
+    if gw.hold_off() {
+        gw.copies_for(Some(&token))?;
+    } else {
+        match gw
+            .acting_for(&headers, None)?
+            .get::<Vec<DeviceInfo>>("/api/devices")
+            .await
+        {
+            Ok(devices) => {
+                gw.heard(true);
+                gw.confirm(&token, &devices);
+            }
+            Err(e) if unreachable(&e) => {
+                gw.heard(false);
+                gw.copies_for(Some(&token))?;
+            }
+            Err(e) => {
+                gw.note_answer(Some(&token), crate::api::failure_status(&e).unwrap_or(502));
+                return Err(e.into());
+            }
+        }
+    }
     let key = pocketcloud_net::new_key();
     let now = Instant::now();
     let mut keys = gw.media_keys.lock().unwrap();
@@ -317,7 +797,8 @@ struct ContentQuery {
 
 /// A small picture of a stored photo. The coordinator is asked whether this
 /// sign-in may see the file every time; the picture itself comes from the
-/// gateway's cache or, once, from the device that stores the file.
+/// gateway's cache or, once, from the device that stores the file. While the
+/// coordinator can't be reached, this device's copies stand in for it.
 async fn preview(
     State(gw): State<Arc<Gateway>>,
     Path(id): Path<String>,
@@ -329,7 +810,7 @@ async fn preview(
         .to_string();
     let token = gw.sign_in(&headers, query.k.as_deref())?;
     let api = gw.acting_for(&headers, query.k.as_deref())?;
-    let file: FileInfo = api.get(&format!("/api/files/{id}")).await?;
+    let (file, live) = gw.file_for(&api, token.as_deref(), &id).await?;
     let none = || Failure(StatusCode::NOT_FOUND, format!("'{}' has no preview", file.name));
     let jpg_path = gw.preview_cache.join(format!("{id}.jpg"));
     let none_path = gw.preview_cache.join(format!("{id}.none"));
@@ -348,39 +829,87 @@ async fn preview(
             ),
         ));
     }
-    let token = token.unwrap_or_default();
-    // A second try, if the first fails in a way a new ticket (which carries
-    // the device's current address) or a new connection can fix.
-    let mut retry = false;
-    loop {
-        let ticket = gw
-            .preview_ticket(&api, &token, &file.host_device_id, retry)
-            .await?;
-        let fetched = match gw.connection(&ticket, retry).await {
-            Ok(conn) => transport::fetch_preview(&conn, &id, &ticket.ticket).await,
-            Err(e) => Err(e),
-        };
-        match fetched {
-            Ok(bytes) => {
-                if !bytes.starts_with(&[0xFF, 0xD8]) {
-                    return Err(Failure(
-                        StatusCode::BAD_GATEWAY,
-                        "the device sent a damaged preview".into(),
-                    ));
-                }
-                cache_preview(&gw.preview_cache, &id, "jpg", &bytes).await;
-                return Ok(preview_response(bytes));
-            }
-            Err(TransferError::Refused { status, .. }) if status == crate::node::PREVIEW_NONE_STATUS => {
-                cache_preview(&gw.preview_cache, &id, "none", b"").await;
-                return Err(none());
-            }
-            // An expired ticket, a stale connection, or a device that restarted
-            // somewhere else.
-            Err(TransferError::Refused { status: 403, .. } | TransferError::Interrupted(_)) if !retry => {
-                retry = true
+    let fetched = match live {
+        true => match gw
+            .preview_with_ticket(&api, &token.unwrap_or_default(), &file)
+            .await
+        {
+            Ok(fetched) => fetched,
+            // The coordinator went away just now.
+            Err(e) if unreachable(&e) && gw.offline.is_some() => {
+                gw.heard(false);
+                gw.preview_with_pass(&file).await?
             }
             Err(e) => return Err(e.into()),
+        },
+        false => gw.preview_with_pass(&file).await?,
+    };
+    match fetched {
+        Ok(bytes) => {
+            if !bytes.starts_with(&[0xFF, 0xD8]) {
+                return Err(Failure(
+                    StatusCode::BAD_GATEWAY,
+                    "the device sent a damaged preview".into(),
+                ));
+            }
+            cache_preview(&gw.preview_cache, &id, "jpg", &bytes).await;
+            Ok(preview_response(bytes))
+        }
+        Err(TransferError::Refused { status, .. }) if status == crate::node::PREVIEW_NONE_STATUS => {
+            cache_preview(&gw.preview_cache, &id, "none", b"").await;
+            Err(none())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Gateway {
+    /// Fetch `file`'s preview from its device with a preview ticket. The outer
+    /// error is about getting the ticket; the inner one, the device's answer.
+    async fn preview_with_ticket(
+        &self,
+        api: &Coordinator,
+        token: &str,
+        file: &FileInfo,
+    ) -> anyhow::Result<Result<Vec<u8>, TransferError>> {
+        // A second try, if the first fails in a way a new ticket (which carries
+        // the device's current address) or a new connection can fix.
+        let mut retry = false;
+        loop {
+            let ticket = self
+                .preview_ticket(api, token, &file.host_device_id, retry)
+                .await?;
+            let fetched = match self.connection(&ticket.node_id, &ticket.node_addr, retry).await {
+                Ok(conn) => transport::fetch_preview(&conn, &file.id, &ticket.ticket).await,
+                Err(e) => Err(e),
+            };
+            match fetched {
+                // An expired ticket, a stale connection, or a device that restarted
+                // somewhere else.
+                Err(TransferError::Refused { status: 403, .. } | TransferError::Interrupted(_)) if !retry => {
+                    retry = true
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    /// Fetch `file`'s preview from its device with this device's pass (the
+    /// coordinator can't be reached).
+    async fn preview_with_pass(&self, file: &FileInfo) -> Result<Result<Vec<u8>, TransferError>, Failure> {
+        let (offline, node_id, node_addr, name) = self.storing_device(file)?;
+        let pass = offline.pass(self.endpoint.id());
+        let mut fresh = false;
+        loop {
+            let conn = self
+                .connection(&node_id, &node_addr, fresh)
+                .await
+                .map_err(|_| unreachable_device(file, &name))?;
+            match transport::fetch_preview(&conn, &file.id, Grant::Pass(pass.clone())).await {
+                // A connection that went stale.
+                Err(TransferError::Interrupted(_)) if !fresh => fresh = true,
+                other => return Ok(other),
+            }
         }
     }
 }
@@ -393,7 +922,7 @@ impl Gateway {
         token: &str,
         device_id: &str,
         renew: bool,
-    ) -> Result<PreviewTicket, Failure> {
+    ) -> anyhow::Result<PreviewTicket> {
         let key = (token.to_string(), device_id.to_string());
         if !renew {
             if let Some((ticket, renew_at)) = self.preview_tickets.lock().unwrap().get(&key) {
@@ -419,14 +948,15 @@ impl Gateway {
         Ok(ticket)
     }
 
-    /// A connection to the device a ticket names: the open one if there is one.
+    /// A connection to the device `node_id`: the open one if there is one.
     async fn connection(
         &self,
-        ticket: &PreviewTicket,
+        node_id: &str,
+        node_addr: &str,
         fresh: bool,
     ) -> Result<iroh::endpoint::Connection, TransferError> {
         if !fresh {
-            let open = self.connections.lock().unwrap().get(&ticket.node_id).cloned();
+            let open = self.connections.lock().unwrap().get(node_id).cloned();
             if let Some(conn) = open {
                 if conn.close_reason().is_none() {
                     return Ok(conn);
@@ -435,7 +965,7 @@ impl Gateway {
         }
         let conn = tokio::time::timeout(
             PREVIEW_CONNECT_TIMEOUT,
-            transport::connect(&self.endpoint, &ticket.node_id, &ticket.node_addr),
+            transport::connect(&self.endpoint, node_id, node_addr),
         )
         .await
         .map_err(|_| TransferError::Interrupted("the device didn't answer".into()))??;
@@ -443,7 +973,7 @@ impl Gateway {
             .connections
             .lock()
             .unwrap()
-            .insert(ticket.node_id.clone(), conn.clone())
+            .insert(node_id.to_string(), conn.clone())
         {
             old.close(0u32.into(), b"replaced");
         }
@@ -509,8 +1039,9 @@ async fn content(
     let id = uuid::Uuid::parse_str(&id)
         .map_err(|_| Failure(StatusCode::BAD_REQUEST, "invalid file id".into()))?
         .to_string();
+    let token = gw.sign_in(&headers, query.k.as_deref())?;
     let api = gw.acting_for(&headers, query.k.as_deref())?;
-    let file: FileInfo = api.get(&format!("/api/files/{id}")).await?;
+    let (file, live) = gw.file_for(&api, token.as_deref(), &id).await?;
     let range = match headers.get(RANGE).and_then(|v| v.to_str().ok()) {
         Some(spec) => match parse_range(spec, file.size) {
             Some(r) => Some(r),
@@ -527,23 +1058,38 @@ async fn content(
     let (start, end) = range.unwrap_or((0, file.size.saturating_sub(1)));
     let len = if file.size == 0 { 0 } else { end - start + 1 };
 
-    let ticket: TransferTicket = api
-        .post(
-            &format!("/api/files/{id}/download"),
-            &CreateDownloadRequest {
-                client_node_id: gw.endpoint.id().to_string(),
-            },
-        )
-        .await?;
-    let incoming = transport::open_download(
-        &gw.endpoint,
-        &ticket.node_id,
-        &ticket.node_addr,
-        &id,
-        &ticket.ticket,
-        start,
-    )
-    .await?;
+    let ticket: Option<anyhow::Result<TransferTicket>> = match live {
+        true => Some(
+            api.post(
+                &format!("/api/files/{id}/download"),
+                &CreateDownloadRequest {
+                    client_node_id: gw.endpoint.id().to_string(),
+                },
+            )
+            .await,
+        ),
+        false => None,
+    };
+    let incoming = match ticket {
+        Some(Ok(ticket)) => {
+            transport::open_download(
+                &gw.endpoint,
+                &ticket.node_id,
+                &ticket.node_addr,
+                &id,
+                &ticket.ticket,
+                start,
+            )
+            .await?
+        }
+        // The coordinator went away just now.
+        Some(Err(e)) if unreachable(&e) && gw.offline.is_some() => {
+            gw.heard(false);
+            gw.open_with_pass(&file, start).await?
+        }
+        Some(Err(e)) => return Err(e.into()),
+        None => gw.open_with_pass(&file, start).await?,
+    };
     if incoming.size != file.size {
         incoming.close();
         return Err(Failure(
@@ -757,6 +1303,16 @@ async fn upload(
     if bearer(&headers).is_none() {
         return Err(Failure(StatusCode::UNAUTHORIZED, "sign in first".into()));
     }
+    let paused = || {
+        Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Can't reach the coordinator, so nothing can be uploaded right now: try again once it's back."
+                .into(),
+        )
+    };
+    if gw.hold_off() {
+        return Err(paused());
+    }
     if let Some(announced) = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -790,7 +1346,14 @@ async fn upload(
         let file_id = loop {
             attempt += 1;
             // Asking again continues the same upload.
-            let ticket: TransferTicket = api.post("/api/uploads", &request).await?;
+            let ticket: TransferTicket = match api.post("/api/uploads", &request).await {
+                Ok(ticket) => ticket,
+                Err(e) if unreachable(&e) => {
+                    gw.heard(false);
+                    return Err(paused());
+                }
+                Err(e) => return Err(e.into()),
+            };
             match transport::upload(&gw.endpoint, &ticket, &held, size).await {
                 Ok(_) => break ticket.file_id,
                 Err(e) if e.is_retryable() && attempt < UPLOAD_ATTEMPTS => {

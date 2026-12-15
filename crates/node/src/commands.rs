@@ -500,11 +500,7 @@ fn library_copy(
             ))
         }
     };
-    // The copy was current when it was received, and whenever the
-    // coordinator last answered this device since.
-    let last_answer = copies::read_contact(home).and_then(|c| c.last_answer);
-    let as_of = last_answer.unwrap_or(0).max(kept.kept_at);
-    let as_of = human_ago(as_of, now_secs());
+    let as_of = human_ago(copies::current_as_of(home, kept.kept_at), now_secs());
     if listing {
         println!(
             "Can't reach the coordinator, so this is the copy of your library kept on this \
