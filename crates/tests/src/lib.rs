@@ -28,15 +28,26 @@ pub const HEARTBEAT: Duration = Duration::from_millis(150);
 /// accident; devices that stop cleanly say so at once anyway.
 pub const OFFLINE_AFTER_SECS: i64 = 5;
 
-/// The test coordinator checks this often whether it needs a new backup.
+/// A coordinator from [`backing_up`] checks this often whether it needs a new backup.
 pub const BACKUP_CHECK: Duration = Duration::from_millis(200);
 
-/// Settings the test coordinator runs with.
+/// Settings the test coordinator runs with. It takes a backup when it starts,
+/// and then not again during a test (tests about backups use [`backing_up`]):
+/// a backup after every change, fetched by every device, is a lot of disk
+/// work, which slows other tests down on a busy machine.
 pub fn test_settings() -> Settings {
     Settings {
         offline_after_secs: OFFLINE_AFTER_SECS,
-        backup_check: BACKUP_CHECK,
+        backup_check: Duration::from_secs(3600),
         ..Settings::default()
+    }
+}
+
+/// [`test_settings`], checking for a new backup every [`BACKUP_CHECK`].
+pub fn backing_up() -> Settings {
+    Settings {
+        backup_check: BACKUP_CHECK,
+        ..test_settings()
     }
 }
 

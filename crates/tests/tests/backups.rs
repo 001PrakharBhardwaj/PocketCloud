@@ -59,7 +59,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owners_devices_keep_backups_of_the_coordinator() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let android = cloud.device("android", "1GB").await;
@@ -103,7 +103,7 @@ async fn the_owners_devices_keep_backups_of_the_coordinator() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_real_changes_make_new_backups() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let android = cloud.device("android", "1GB").await;
     upload(&android, "this", None, "a.txt", 10).await;
@@ -130,7 +130,7 @@ async fn only_real_changes_make_new_backups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_keeps_only_the_newest_backups() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let android = cloud.device("android", "1GB").await;
     for n in 0..KEEP_BACKUPS + 2 {
@@ -150,7 +150,7 @@ async fn a_device_keeps_only_the_newest_backups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_owners_devices_get_backups() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let android = cloud.device("android", "1GB").await;
     upload(&android, "this", None, "mine.txt", 10).await;
@@ -220,7 +220,7 @@ async fn only_the_owners_devices_get_backups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_coordinator_is_rebuilt_from_a_devices_backup() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let mut android = cloud.device("android", "1GB").await;
@@ -254,7 +254,7 @@ async fn a_lost_coordinator_is_rebuilt_from_a_devices_backup() {
     let restored = backup::restore(&kept, &db, &key, false).await.unwrap();
     assert_eq!((restored.accounts, restored.devices, restored.files), (1, 2, 1));
     assert!(restored.replaced.is_empty());
-    let cloud = Cloud::start_in(new_home, test_settings(), Some(address)).await;
+    let cloud = Cloud::start_in(new_home, backing_up(), Some(address)).await;
     assert_eq!(cloud.url, old_url, "same identity, same address");
 
     // Everyone signs in as before; the devices reconnect by themselves.
@@ -288,7 +288,7 @@ async fn a_lost_coordinator_is_rebuilt_from_a_devices_backup() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restoring_never_overwrites_without_being_told_to() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let android = cloud.device("android", "1GB").await;
     upload(&android, "this", None, "a.txt", 10).await;
@@ -378,7 +378,7 @@ async fn restoring_never_overwrites_without_being_told_to() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_written_by_hand_restores_the_same_cloud() {
-    let cloud = Cloud::start().await;
+    let cloud = Cloud::start_with(backing_up()).await;
     cloud.signup().await;
     let android = cloud.device("android", "1GB").await;
     upload(&android, "this", None, "a.txt", 10).await;
