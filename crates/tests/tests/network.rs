@@ -26,7 +26,7 @@ async fn heartbeat(dev: &Device, node_id: &str, node_addr: &str) -> anyhow::Resu
         .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_have_permanent_identities() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -64,7 +64,7 @@ async fn devices_have_permanent_identities() {
     heartbeat(&android, &node_id(&android), "").await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_identity_belongs_to_one_device() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -101,7 +101,7 @@ async fn an_identity_belongs_to_one_device() {
     assert!(msg.contains("invalid device network identity"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_from_before_identities_gets_one_when_it_starts() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -126,7 +126,7 @@ async fn a_device_from_before_identities_gets_one_when_it_starts() {
     assert_eq!(old.stored_ids(), vec![file.id]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transfers_use_the_devices_current_address() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -146,7 +146,7 @@ async fn transfers_use_the_devices_current_address() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn network_settings_are_checked_before_they_are_saved() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home {
@@ -180,7 +180,7 @@ async fn network_settings_are_checked_before_they_are_saved() {
     assert_eq!(std::fs::read(home.config_path()).unwrap(), b"{ broken");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_only_talk_to_their_own_coordinator() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -216,7 +216,7 @@ async fn devices_only_talk_to_their_own_coordinator() {
     assert_eq!(pocketcloud::api::failure_status(&err), Some(401), "{err:#}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_coordinator_keeps_its_identity() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pocketcloud.key");
@@ -237,7 +237,7 @@ async fn the_coordinator_keeps_its_identity() {
     assert!(msg.contains("coordinator's key"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_server_address_is_explained() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home {
@@ -264,7 +264,7 @@ async fn a_wrong_server_address_is_explained() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_stops_promptly_when_the_coordinator_has_vanished() {
     let mut cloud = Cloud::start().await;
     let cable = cloud.behind_cable().await;

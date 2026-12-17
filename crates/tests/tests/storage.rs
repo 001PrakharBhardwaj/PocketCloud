@@ -35,7 +35,7 @@ fn entry(id: &str, size: u64) -> InventoryEntry {
     InventoryEntry { id: id.into(), size }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_file_is_flagged_and_comes_back() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -85,7 +85,7 @@ async fn a_missing_file_is_flagged_and_comes_back() {
     wait_for_state(&api, "a.jpg", FileState::Available).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unexpected_files_are_set_aside_not_deleted() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -133,14 +133,14 @@ async fn unexpected_files_are_set_aside_not_deleted() {
     assert!(orphaned.join(&file.id).exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_in_transit_are_never_orphans() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let mut android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let api = laptop.client();
     let a = upload(&laptop, "android", None, "a.jpg", 1000).await;
     let b = upload(&laptop, "android", None, "b.jpg", 1000).await;
@@ -198,7 +198,7 @@ async fn files_in_transit_are_never_orphans() {
     assert_eq!((resp.missing, resp.restored), (0, 0));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dealing_with_missing_files() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

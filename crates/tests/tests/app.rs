@@ -69,7 +69,7 @@ async fn online(api: &Coordinator, name: &str) {
     .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cloud_is_created_here_and_runs_again_after_a_restart() {
     let (_dir, dirs) = app_dirs();
     assert!(!dirs.is_set_up());
@@ -110,7 +110,7 @@ async fn a_cloud_is_created_here_and_runs_again_after_a_restart() {
     running.stop().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_device_joins_with_an_invitation() {
     let (_a, laptop) = app_dirs();
     let host = create_cloud(laptop.clone(), new_cloud("laptop"), tuning())
@@ -160,7 +160,7 @@ async fn another_device_joins_with_an_invitation() {
     host.stop().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mistakes_leave_nothing_behind() {
     let (_dir, dirs) = app_dirs();
     for (change, expected) in [
@@ -218,7 +218,7 @@ async fn mistakes_leave_nothing_behind() {
     running.stop().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_web_interface_finds_a_free_port() {
     let (_dir, dirs) = app_dirs();
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -253,7 +253,7 @@ async fn the_web_interface_finds_a_free_port() {
     drop(busy);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_one_copy_of_the_app_runs() {
     let (_dir, dirs) = app_dirs();
     let held = dirs.lock().expect("the first copy");

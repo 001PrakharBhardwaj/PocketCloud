@@ -13,7 +13,7 @@ async fn invitation(from: &Coordinator, cloud: &Cloud) -> String {
         .link
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_joins_with_an_invitation() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -60,7 +60,7 @@ async fn a_device_joins_with_an_invitation() {
     assert_eq!(names, ["laptop", "phone", "tablet"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invitations_are_checked() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -145,7 +145,7 @@ async fn invitations_are_checked() {
     assert!(msg.contains("cloud address"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invitation_joins_the_account_it_came_from() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -178,7 +178,7 @@ async fn an_invitation_joins_the_account_it_came_from() {
     assert_eq!(mine, ["laptop"]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guessing_codes_is_limited() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -204,7 +204,7 @@ fn transport_id() -> String {
     iroh::SecretKey::generate().public().to_string()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_web_interface_shows_an_invitation() {
     use reqwest::{Method, StatusCode};
     let cloud = Cloud::start().await;

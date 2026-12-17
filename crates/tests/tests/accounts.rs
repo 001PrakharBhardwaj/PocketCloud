@@ -78,7 +78,7 @@ async fn login_with(api: &Coordinator, email: &str, password: &str) -> anyhow::R
     .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logout_ends_the_session() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -113,7 +113,7 @@ async fn logout_ends_the_session() {
     assert!(laptop.client().get::<Vec<FileInfo>>("/api/files").await.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_and_revoke_sessions() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -180,28 +180,30 @@ async fn list_and_revoke_sessions() {
     assert!(a.home.load().unwrap().user_token.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unused_sessions_expire() {
     let cloud = Cloud::start_with(Settings {
-        session_idle_secs: 2,
+        session_idle_secs: 4,
         ..test_settings()
     })
     .await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let (busy, idle) = (Computer::new(), Computer::new());
-    busy.login(&cloud).await;
     idle.login(&cloud).await;
+    let idle_since = std::time::Instant::now();
+    busy.login(&cloud).await;
 
-    // Being used keeps a session alive past the idle limit.
-    for _ in 0..8 {
+    // Being used keeps a session alive past the idle limit (used often
+    // enough that even a slow machine never leaves it idle that long).
+    while idle_since.elapsed() < Duration::from_secs(6) {
         works(&cloud, &busy.token()).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
     works(&cloud, &busy.token()).await.unwrap();
     let msg = err_text(works(&cloud, &idle.token()).await);
     assert!(
-        msg.contains("your sign-in expired after 2 seconds without use"),
+        msg.contains("your sign-in expired after 4 seconds without use"),
         "{msg}"
     );
     assert_eq!(
@@ -213,7 +215,7 @@ async fn unused_sessions_expire() {
     assert!(laptop.client().get::<Vec<FileInfo>>("/api/files").await.is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn change_password() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -277,7 +279,7 @@ async fn change_password() {
     raw_login(&cloud, EMAIL, PASSWORD).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn password_guessing_is_limited() {
     let cloud = Cloud::start_with(Settings {
         auth_window_secs: 5,
@@ -340,7 +342,7 @@ async fn password_guessing_is_limited() {
     assert!(msg.contains("too many wrong passwords"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_accounts_are_limited_per_network() {
     let cloud = Cloud::start_with(Settings {
         max_signups_per_ip: 2,
@@ -388,7 +390,7 @@ async fn new_accounts_are_limited_per_network() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn over_encrypted_connections_guesses_are_limited_per_identity() {
     let cloud = Cloud::start_with(Settings {
         auth_window_secs: 60,

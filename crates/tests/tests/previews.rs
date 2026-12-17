@@ -96,7 +96,7 @@ fn status(r: Result<Vec<u8>, TransferError>) -> u16 {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn photos_get_previews_and_other_files_do_not() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -146,7 +146,7 @@ async fn photos_get_previews_and_other_files_do_not() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn previews_stay_visible_while_their_device_is_offline() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -181,7 +181,7 @@ async fn previews_stay_visible_while_their_device_is_offline() {
     assert_eq!(decoded(&resp.bytes().await.unwrap()).width(), 240);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signed_in_browser_only_sees_its_own_previews() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -219,7 +219,7 @@ async fn a_signed_in_browser_only_sees_its_own_previews() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn previews_need_a_ticket_for_that_device_and_that_requester() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -327,7 +327,7 @@ async fn previews_need_a_ticket_for_that_device_and_that_requester() {
     thief.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn previews_keep_loading_while_the_coordinator_is_unreachable() {
     let mut cloud = Cloud::start().await;
     let cable = cloud.behind_cable().await;
@@ -360,7 +360,7 @@ async fn previews_keep_loading_while_the_coordinator_is_unreachable() {
     me.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn previews_follow_their_file_and_go_when_it_does() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -396,7 +396,7 @@ async fn previews_follow_their_file_and_go_when_it_does() {
     assert!(!on_laptop.exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leftover_previews_are_cleared_when_a_device_starts() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -426,7 +426,7 @@ async fn leftover_previews_are_cleared_when_a_device_starts() {
     assert!(!foreign.exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_stored_before_previews_existed_get_them_when_the_device_starts() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

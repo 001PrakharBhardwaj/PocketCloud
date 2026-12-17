@@ -23,7 +23,7 @@ async fn error_of(resp: reqwest::Response) -> (StatusCode, String) {
     (status, v["error"].as_str().unwrap_or_default().to_string())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_browser_signs_in_browses_uploads_and_views() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -132,7 +132,7 @@ async fn a_browser_signs_in_browses_uploads_and_views() {
     assert_eq!(resp.bytes().await.unwrap().to_vec(), photo);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn videos_can_seek() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -188,7 +188,7 @@ async fn videos_can_seek() {
     assert_eq!(resp.headers()[CONTENT_RANGE], "bytes */1000000");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_that_could_run_code_are_only_downloaded() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -223,7 +223,7 @@ async fn files_that_could_run_code_are_only_downloaded() {
     assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_file_is_never_delivered_whole() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -254,7 +254,7 @@ async fn a_damaged_file_is_never_delivered_whole() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refusals_are_explained() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

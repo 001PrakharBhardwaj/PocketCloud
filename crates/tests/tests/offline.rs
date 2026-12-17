@@ -66,7 +66,7 @@ async fn ask(
         .status
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_keep_a_copy_of_the_library_and_of_each_other() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -141,7 +141,7 @@ async fn devices_keep_a_copy_of_the_library_and_of_each_other() {
     copy_where(&phone, "drop the deleted file", |lib| !has_file(lib, "beach.jpg")).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn copies_are_fetched_again_only_after_a_change() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -178,7 +178,7 @@ async fn copies_are_fetched_again_only_after_a_change() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn files_can_be_read_while_the_coordinator_is_off() {
     let mut cloud = Cloud::start().await;
     cloud.signup().await;
@@ -285,7 +285,7 @@ async fn files_can_be_read_while_the_coordinator_is_off() {
     assert!(msg.contains("isn't one of your cloud's devices"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_passes_are_checked() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -511,7 +511,7 @@ async fn read_passes_are_checked() {
     thief.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_note_whether_the_coordinator_answers() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -559,7 +559,7 @@ fn sign_ins_remembered(dev: &Device) -> usize {
         .unwrap_or(0)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_browser_keeps_browsing_while_the_coordinator_is_off() {
     use reqwest::header::{CONTENT_TYPE, RANGE};
     use reqwest::{Method, StatusCode};

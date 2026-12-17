@@ -87,7 +87,7 @@ async fn housekeeping(cloud: &Cloud) {
     db.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_upload_continues_where_it_stopped() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -127,7 +127,7 @@ async fn an_interrupted_upload_continues_where_it_stopped() {
     assert_eq!(device(&devices(&api).await, "android").reserved_bytes, 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_put_again_continues_an_unfinished_upload() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -159,7 +159,7 @@ async fn running_put_again_continues_an_unfinished_upload() {
     assert_eq!(files(&api).await.len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_same_file_continues_an_upload() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -206,7 +206,7 @@ async fn only_the_same_file_continues_an_upload() {
     assert_eq!(files(&api).await.len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bad_partial_is_thrown_away_and_the_upload_starts_over() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -246,7 +246,7 @@ async fn a_bad_partial_is_thrown_away_and_the_upload_starts_over() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_but_unconfirmed_upload_is_checked_again_not_resent() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -273,7 +273,7 @@ async fn a_stored_but_unconfirmed_upload_is_checked_again_not_resent() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interrupted_download_continues_where_it_stopped() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -340,7 +340,7 @@ async fn an_interrupted_download_continues_where_it_stopped() {
     assert!(!part.exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unfinished_uploads_time_out_only_without_activity() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -378,7 +378,7 @@ async fn unfinished_uploads_time_out_only_without_activity() {
     assert_eq!(device(&d, "android").reserved_bytes, 2000);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_only_keeps_its_own_transfers_alive() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -428,7 +428,7 @@ async fn a_device_only_keeps_its_own_transfers_alive() {
     assert!(err_text(refused).contains("too many files in progress"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moves_time_out_only_without_activity() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -436,7 +436,7 @@ async fn moves_time_out_only_without_activity() {
     let _android = cloud.device("android", "1GB").await;
     // A target driven by hand, so the move stays in progress.
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let a = upload(&laptop, "android", None, "a.jpg", 1000).await;
     let b = upload(&laptop, "android", None, "b.jpg", 1000).await;
     let api = laptop.client();
@@ -569,7 +569,7 @@ async fn wait_for_new_address(cloud: &Cloud, dev: &Device, old: &str) {
     db.close().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_waits_out_a_lost_connection_and_continues() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -626,7 +626,7 @@ async fn a_move_waits_out_a_lost_connection_and_continues() {
     assert_eq!(file_named(&api, "a.jpg").await.host_device_name, "laptop");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_that_stops_getting_anywhere_fails_and_cleans_up() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

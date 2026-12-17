@@ -57,7 +57,7 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owners_devices_keep_backups_of_the_coordinator() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -101,7 +101,7 @@ async fn the_owners_devices_keep_backups_of_the_coordinator() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_real_changes_make_new_backups() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -128,7 +128,7 @@ async fn only_real_changes_make_new_backups() {
     assert!(!before.contains(&after[0]));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_keeps_only_the_newest_backups() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -148,7 +148,7 @@ async fn a_device_keeps_only_the_newest_backups() {
     assert_eq!(leftovers, KEEP_BACKUPS);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_owners_devices_get_backups() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -218,7 +218,7 @@ async fn only_the_owners_devices_get_backups() {
     assert!(!body.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_coordinator_is_rebuilt_from_a_devices_backup() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -286,7 +286,7 @@ async fn a_lost_coordinator_is_rebuilt_from_a_devices_backup() {
     assert_eq!(std::fs::read(&aside).unwrap(), b"added after the backup");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restoring_never_overwrites_without_being_told_to() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -376,7 +376,7 @@ async fn restoring_never_overwrites_without_being_told_to() {
     assert!(!elsewhere.path().join("c.db").exists());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_written_by_hand_restores_the_same_cloud() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

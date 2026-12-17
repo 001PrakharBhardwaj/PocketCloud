@@ -16,7 +16,7 @@ fn path_of(lib: &Library, id: &str) -> String {
     lib.file_path(lib.files.iter().find(|f| f.id == id).expect("file"))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folders_hold_files_from_any_device() {
     let (_cloud, laptop, android) = setup().await;
     commands::mkdir(&laptop.home, "Photos/2026/Goa".into())
@@ -62,7 +62,7 @@ async fn folders_hold_files_from_any_device() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn names_are_unique_within_a_folder_only() {
     let (_cloud, laptop, _android) = setup().await;
     commands::mkdir(&laptop.home, "A".into()).await.unwrap();
@@ -106,7 +106,7 @@ async fn names_are_unique_within_a_folder_only() {
     assert_eq!(library(&laptop.client()).await.files.len(), 3);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_names_are_refused() {
     let (cloud, laptop, _android) = setup().await;
     let work = tempfile::tempdir().unwrap();
@@ -140,7 +140,7 @@ async fn bad_names_are_refused() {
     assert!(library(&api).await.files.is_empty() && library(&api).await.folders.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moving_and_renaming_changes_only_the_index() {
     let (_cloud, laptop, android) = setup().await;
     commands::mkdir(&laptop.home, "Inbox".into()).await.unwrap();
@@ -181,7 +181,7 @@ async fn moving_and_renaming_changes_only_the_index() {
     assert_eq!(path_of(&library(&laptop.client()).await, &photo.id), "beach.jpg");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn impossible_moves_are_refused() {
     let (_cloud, laptop, _android) = setup().await;
     commands::mkdir(&laptop.home, "A/B/C".into()).await.unwrap();
@@ -213,7 +213,7 @@ async fn impossible_moves_are_refused() {
     assert_eq!(a.parent_id, ROOT_FOLDER, "A did not move");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_folders() {
     let (_cloud, laptop, mut android) = setup().await;
     commands::mkdir(&laptop.home, "Trip/Day 1".into()).await.unwrap();
@@ -258,7 +258,7 @@ async fn deleting_folders() {
     commands::mkdir(&laptop.home, "Trip".into()).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folder_deleted_during_upload_leaves_nothing_behind() {
     let (_cloud, laptop, android) = setup().await;
     commands::mkdir(&laptop.home, "Inbox".into()).await.unwrap();
@@ -306,7 +306,7 @@ async fn folder_deleted_during_upload_leaves_nothing_behind() {
     assert!(library(&api).await.files.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folders_are_private_to_their_account() {
     let (cloud, laptop, _android) = setup().await;
     commands::mkdir(&laptop.home, "Private".into()).await.unwrap();
@@ -342,7 +342,7 @@ async fn folders_are_private_to_their_account() {
     assert_eq!(library(&laptop.client()).await.folders.len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nesting_depth_is_limited() {
     let (cloud, _laptop, _android) = setup().await;
     let api = cloud.owner().await;

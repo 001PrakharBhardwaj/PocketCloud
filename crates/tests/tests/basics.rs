@@ -6,7 +6,7 @@ use pocketcloud::transport::{self, Grant, RequestKind, TransferRequest};
 use pocketcloud_proto::*;
 use pocketcloud_tests::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upload_to_chosen_device_and_download_original_elsewhere() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -38,7 +38,7 @@ async fn upload_to_chosen_device_and_download_original_elsewhere() {
     assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&photo).unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn store_on_this_device_and_empty_file() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -60,7 +60,7 @@ async fn store_on_this_device_and_empty_file() {
     assert_eq!(std::fs::read(&out).unwrap().len(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quota_is_enforced() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -77,7 +77,7 @@ async fn quota_is_enforced() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_device_files_stay_listed_but_unavailable() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -113,7 +113,7 @@ async fn offline_device_files_stay_listed_but_unavailable() {
         .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crashed_device_goes_offline_after_timeout() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -132,7 +132,7 @@ async fn crashed_device_goes_offline_after_timeout() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_while_offline_is_applied_on_reconnect() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -198,7 +198,7 @@ async fn delete_while_offline_is_applied_on_reconnect() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_refuse_transfers_without_valid_tickets() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -268,7 +268,7 @@ async fn devices_refuse_transfers_without_valid_tickets() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accounts_are_isolated() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -311,7 +311,7 @@ async fn accounts_are_isolated() {
     assert!(msg.contains("not found"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_device_is_offline_at_once_even_with_a_heartbeat_in_flight() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

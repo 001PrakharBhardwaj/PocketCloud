@@ -37,7 +37,7 @@ async fn start_move(api: &Coordinator, file_id: &str, target: &DeviceInfo) -> an
     .await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_keeps_one_identical_copy() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -91,7 +91,7 @@ async fn move_keeps_one_identical_copy() {
     assert_eq!(ipad.stored_ids(), Vec::<String>::new());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refused_moves_leave_the_file_alone() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -137,7 +137,7 @@ async fn refused_moves_leave_the_file_alone() {
     assert!(msg.contains("removed as lost"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_move_in_progress_is_visible_and_exclusive() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -145,7 +145,7 @@ async fn a_move_in_progress_is_visible_and_exclusive() {
     let _android = cloud.device("android", "1GB").await;
     // "slow" is driven by hand, so its move stays in progress as long as we like.
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let file = upload(&laptop, "android", None, "a.jpg", 4000).await;
 
     commands::relocate(&laptop.home, "a.jpg".into(), "slow".into(), false)
@@ -197,14 +197,14 @@ async fn a_move_in_progress_is_visible_and_exclusive() {
     assert_eq!(file_named(&api, "a.jpg").await.host_device_name, "laptop");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn completing_twice_is_harmless_and_late_steps_are_refused() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let file = upload(&laptop, "android", None, "a.jpg", 3000).await;
     let api = laptop.client();
     let r = start_move(&api, &file.id, device(&devices(&api).await, "slow"))
@@ -314,14 +314,14 @@ async fn completing_twice_is_harmless_and_late_steps_are_refused() {
     assert!(msg.contains("no longer active"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_file_mid_move_cancels_the_move() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let api = laptop.client();
     let slow_info = device(&devices(&api).await, "slow").clone();
 
@@ -371,14 +371,14 @@ async fn deleting_a_file_mid_move_cancels_the_move() {
     assert!(beat(&slow).await.is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_gone_before_the_fetch_fails_the_move() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let mut android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let api = laptop.client();
     let file = upload(&laptop, "android", None, "a.jpg", 1000).await;
     let r = start_move(&api, &file.id, device(&devices(&api).await, "slow"))
@@ -400,14 +400,14 @@ async fn source_gone_before_the_fetch_fails_the_move() {
     assert_eq!(android.stored_ids(), vec![file.id]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_move_back_until_the_old_copy_is_cleaned_up() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
     let laptop = cloud.device("laptop", "1GB").await;
     let mut android = cloud.device("android", "1GB").await;
     let slow = cloud.registered_device("slow", "1GB").await;
-    beat(&slow).await;
+    let _online = keep_alive(&slow);
     let api = laptop.client();
     let file = upload(&laptop, "android", None, "a.jpg", 1000).await;
     let r = start_move(&api, &file.id, device(&devices(&api).await, "slow"))
@@ -445,7 +445,7 @@ async fn no_move_back_until_the_old_copy_is_cleaned_up() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_corrupt_or_missing_source_never_replaces_the_file() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -484,7 +484,7 @@ async fn a_corrupt_or_missing_source_never_replaces_the_file() {
     assert_eq!(device(&devices(&api).await, "laptop").reserved_bytes, 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn move_a_folder() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -532,7 +532,7 @@ async fn move_a_folder() {
     assert!(file_named(&api, "a.jpg").await.moving_to.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_a_device_after_moving_its_files_off() {
     let cloud = Cloud::start().await;
     cloud.signup().await;

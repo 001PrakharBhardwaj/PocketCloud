@@ -614,6 +614,61 @@ pub async fn beat(dev: &Device) -> Vec<PendingOp> {
     resp.ops
 }
 
+/// Keep `dev` (driven by hand, its node not running) online until dropped:
+/// heartbeats from a thread of its own, so a busy test machine can't make it
+/// look offline between two steps of a test. Heartbeats only say it's there:
+/// the work queued for it stays queued until a test hands it out with
+/// [`beat`] and acknowledges it.
+pub fn keep_alive(dev: &Device) -> KeepAlive {
+    let config = dev.home.load().expect("config");
+    let key = transport::device_key(config.device.as_ref().expect("registered")).unwrap();
+    let node_id = transport::node_id_of(&key);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let api_config = config.clone();
+    let thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let api = commands::user_client(&api_config).expect("client");
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                let _: anyhow::Result<HeartbeatResponse> = api
+                    .post(
+                        "/api/devices/heartbeat",
+                        &HeartbeatRequest {
+                            node_id: node_id.clone(),
+                            node_addr: String::new(),
+                            disk_free_bytes: 1 << 40,
+                            receiving: Vec::new(),
+                        },
+                    )
+                    .await;
+                tokio::time::sleep(HEARTBEAT).await;
+            }
+        });
+    });
+    KeepAlive {
+        stop,
+        thread: Some(thread),
+    }
+}
+
+/// See [`keep_alive`].
+pub struct KeepAlive {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Not joined: the test may end before a heartbeat in flight does.
+        self.thread.take();
+    }
+}
+
 /// Fetch the source copy of a move the way the target device `dev` does, using
 /// its identity (the source ticket only works for it).
 pub async fn try_pull(dev: &Device, source: &RelocationSource) -> Result<Vec<u8>, transport::TransferError> {

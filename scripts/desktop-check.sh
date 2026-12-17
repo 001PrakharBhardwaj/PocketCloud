@@ -50,12 +50,15 @@ sleep 1
 app() { "$BIN/pocketcloud-desktop" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
 window() { xdotool search --onlyvisible --name '^PocketCloud$' 2>/dev/null | head -1; }
 shot() { import -window root "$CHECK/$1.png"; }
+# How much the screen varies (0 for a blank one): a drawn page has text and boxes.
+drawn() { import -window root "$CHECK/now.png" && [ "$(convert "$CHECK/now.png" -format '%[fx:standard_deviation>0.02]' info:)" = 1 ]; }
 running() { pgrep -fc "^$BIN/pocketcloud-desktop" || true; }
 
 step "First start: the setup page"
 app
 eventually '[ -n "$(window)" ]' 300 || fail "no window"
-sleep 2
+eventually drawn 150 || fail "the window stayed blank (variation: $(convert "$CHECK/now.png" -format '%[fx:standard_deviation]' info:))"
+sleep 1
 shot 1-setup
 pass "the setup page is shown"
 

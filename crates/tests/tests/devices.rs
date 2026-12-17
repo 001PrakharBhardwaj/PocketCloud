@@ -10,7 +10,7 @@ fn device<'a>(list: &'a [DeviceInfo], name: &str) -> &'a DeviceInfo {
         .unwrap_or_else(|| panic!("no device {name}"))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rename_device() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -49,7 +49,7 @@ async fn rename_device() {
     assert!(msg.contains("no device named 'nope'"), "{msg}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn change_quota() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -86,7 +86,7 @@ async fn change_quota() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_empty_device_and_rejoin() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -117,7 +117,7 @@ async fn remove_empty_device_and_rejoin() {
     upload(&laptop, "iphone", None, "a.jpg", 10).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_a_device_with_files_needs_a_decision() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -134,7 +134,7 @@ async fn removing_a_device_with_files_needs_a_decision() {
     assert!(file_named(&laptop.client(), "a.jpg").await.available);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remove_lost_device_while_online() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -191,7 +191,7 @@ async fn remove_lost_device_while_online() {
     assert_eq!(laptop.stored_ids(), vec![keep.id]);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_device_that_comes_back_is_refused() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -220,7 +220,7 @@ async fn lost_device_that_comes_back_is_refused() {
     upload(&laptop, "android", None, "new.jpg", 10).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_uploads_to_a_lost_device_disappear() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
@@ -252,7 +252,7 @@ async fn pending_uploads_to_a_lost_device_disappear() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registering_retires_the_sign_in_session() {
     let cloud = Cloud::start().await;
     cloud.signup().await;
