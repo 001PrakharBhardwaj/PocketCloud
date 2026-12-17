@@ -91,9 +91,13 @@ curl -sf http://127.0.0.1:8803/ >/dev/null && pass "still running in the backgro
 
 step "Starting it again shows the one that runs"
 before=$(running)
+nodes=$(grep -c "storing files in" "$CHECK/app.log" || true)
 app
-sleep 5
-[ "$(running)" = "$before" ] && pass "no second copy runs" || fail "a second copy is running"
+# The second copy needs a moment to start (slow on CI) before it finds the first and leaves.
+sleep 2
+eventually '[ "$(running)" = "$before" ]' 300 && pass "the second copy left" || fail "a second copy is still running"
+[ "$(grep -c "storing files in" "$CHECK/app.log" || true)" = "$nodes" ] \
+  && pass "it started nothing: one storage node runs" || fail "a second storage node started"
 
 step "Stopped (as when the computer shuts down), then started again: straight to the cloud"
 pkill -f "^$BIN/pocketcloud-desktop"
