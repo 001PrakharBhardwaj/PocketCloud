@@ -43,6 +43,9 @@ pub(crate) struct Shared {
     app: Mutex<Option<AppHandle>>,
     #[cfg(desktop)]
     pub(crate) tray: Mutex<Option<tray::TrayItems>>,
+    /// How opening PocketCloud from anywhere (Tailscale) is going.
+    #[cfg(desktop)]
+    pub(crate) anywhere: Mutex<tray::Anywhere>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -78,6 +81,8 @@ fn shared_for(root: std::path::PathBuf) -> anyhow::Result<(Arc<Shared>, bool)> {
         app: Mutex::new(None),
         #[cfg(desktop)]
         tray: Mutex::new(None),
+        #[cfg(desktop)]
+        anywhere: Mutex::new(tray::Anywhere::Off),
     });
     Ok((SHARED.get_or_init(|| state).clone(), true))
 }
@@ -139,7 +144,10 @@ pub fn run() {
             join_cloud,
             setup_notice,
             start_again,
-            platform
+            platform,
+            tailscale_notice,
+            tailscale_open_link,
+            tailscale_try_again
         ])
         .setup(|app| {
             // `POCKETCLOUD_DATA` puts everything in another folder (a portable
@@ -170,6 +178,8 @@ pub fn run() {
                     }
                     #[cfg(desktop)]
                     tray::refresh(&handle, state.running.lock().await.as_ref());
+                    #[cfg(desktop)]
+                    tauri::async_runtime::spawn(tray::check_tailscale(handle.clone()));
                 }
                 let running = state.running.lock().await.is_some();
                 let notice = state.notice.lock().unwrap().is_some();
@@ -283,6 +293,61 @@ fn set_up(app: &AppHandle, started: Running, running: &mut Option<Running>) {
     tray::refresh(app, running.as_ref());
 }
 
+/// Why opening PocketCloud from anywhere doesn't work, for its page.
+#[derive(serde::Serialize)]
+struct TailscaleNotice {
+    message: String,
+    link: Option<String>,
+}
+
+#[tauri::command]
+fn tailscale_notice(app: AppHandle) -> Option<TailscaleNotice> {
+    #[cfg(desktop)]
+    if let tray::Anywhere::Problem(p, _) = &*shared(&app).anywhere.lock().unwrap() {
+        return Some(TailscaleNotice {
+            message: p.message.clone(),
+            link: p.link.clone(),
+        });
+    }
+    let _ = app;
+    None
+}
+
+/// Open the link the Tailscale page shows (only that one), in the browser.
+#[tauri::command]
+fn tailscale_open_link(app: AppHandle) {
+    #[cfg(desktop)]
+    if let tray::Anywhere::Problem(p, _) = &*shared(&app).anywhere.lock().unwrap() {
+        if let Some(link) = &p.link {
+            tray::open_in_browser(link);
+        }
+    }
+    let _ = app;
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+async fn tailscale_try_again(app: AppHandle) -> Result<(), String> {
+    // What was asked last, again.
+    let on = match &*shared(&app).anywhere.lock().unwrap() {
+        tray::Anywhere::Problem(_, on) => *on,
+        _ => true,
+    };
+    match tray::set_tailscale(app.clone(), on).await {
+        true => {
+            show(&app).await;
+            Ok(())
+        }
+        false => Err("It didn't work yet.".into()),
+    }
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn tailscale_try_again() -> Result<(), String> {
+    Err("This is for computers.".into())
+}
+
 /// Why the current page is shown, if there's something to say.
 #[tauri::command]
 fn setup_notice(app: AppHandle) -> Option<String> {
@@ -321,7 +386,10 @@ pub(crate) async fn start(app: &AppHandle) -> anyhow::Result<()> {
     let state = shared(app);
     start_shared(&state).await?;
     #[cfg(desktop)]
-    tray::refresh(app, state.running.lock().await.as_ref());
+    {
+        tray::refresh(app, state.running.lock().await.as_ref());
+        tauri::async_runtime::spawn(tray::check_tailscale(app.clone()));
+    }
     Ok(())
 }
 

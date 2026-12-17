@@ -24,6 +24,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+pub mod tailscale;
+
 /// Where the app keeps everything.
 #[derive(Debug, Clone)]
 pub struct AppDirs {
@@ -107,6 +109,12 @@ pub struct AppSettings {
     pub share_on_network: bool,
     /// The web interface's port. 0: any free one.
     pub web_port: u16,
+    /// Open the web interface from anywhere over HTTPS, with Tailscale
+    /// ([`tailscale`]). The web interface then needs its port: no other.
+    pub tailscale: bool,
+    /// The port Tailscale was last told to forward to (0: none), so that
+    /// PocketCloud recognises its own entry there.
+    pub tailscale_port: u16,
 }
 
 impl Default for AppSettings {
@@ -117,6 +125,8 @@ impl Default for AppSettings {
             coordinator_bind: "0.0.0.0:7070".into(),
             share_on_network: false,
             web_port: 8800,
+            tailscale: false,
+            tailscale_port: 0,
         }
     }
 }
@@ -344,6 +354,8 @@ async fn start_coordinator(
 pub struct Running {
     /// Where the web interface is, on this device.
     pub web_url: String,
+    /// Its port, on 127.0.0.1 (and on every address when it's shared).
+    pub web_port: u16,
     /// The address other devices on the network can open it at, if it's shared.
     pub shared_at: Option<std::net::SocketAddr>,
     /// The cloud address.
@@ -385,6 +397,7 @@ impl Running {
         .await;
         match started {
             Ok((node, node_ended, gateway, web_url, shared_at, config)) => Ok(Running {
+                web_port: shared_at.map(|a| a.port()).unwrap_or_else(|| port_of(&web_url)),
                 web_url,
                 shared_at,
                 cloud_address: coordinator
@@ -441,7 +454,20 @@ impl Running {
         let listener = match tokio::net::TcpListener::bind(&listen).await {
             Ok(listener) => listener,
             // Only this computer uses it: any free port will do.
-            Err(_) if !settings.share_on_network => tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            Err(_) if !settings.share_on_network && !settings.tailscale => {
+                tokio::net::TcpListener::bind("127.0.0.1:0").await?
+            }
+            // Tailscale forwards to this port, and nothing else.
+            Err(e) if !settings.share_on_network => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "can't open the web interface for Tailscale on port {}: another program uses \
+                         it. Close that program and try again, or turn off \"Open from anywhere with \
+                         Tailscale\" in PocketCloud's menu",
+                        settings.web_port
+                    )
+                })
+            }
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!(
@@ -452,7 +478,8 @@ impl Running {
             }
         };
         let local = listener.local_addr()?;
-        let web_url = format!("http://127.0.0.1:{}/", local.port());
+        let web_port = local.port();
+        let web_url = format!("http://127.0.0.1:{web_port}/");
         let shared_at = settings.share_on_network.then_some(local);
         let gateway = Gateway::new(&home, &config).await?;
 
@@ -525,6 +552,14 @@ impl Running {
     }
 }
 
+fn port_of(url: &str) -> u16 {
+    url.trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_default()
+}
+
 /// Whether two cloud addresses name the same coordinator.
 fn same_identity(a: &str, b: &str) -> bool {
     match (
@@ -566,5 +601,8 @@ mod send_check {
         sendable(Running::start(dirs.clone(), tuning.clone()));
         sendable(join_cloud(dirs.clone(), joining, tuning.clone()));
         sendable(create_cloud(dirs.clone(), new, tuning.clone()));
+        let tailscale = tailscale::Tailscale::at("tailscale");
+        sendable(tailscale::turn_on(dirs.clone(), 8800, tailscale.clone()));
+        sendable(tailscale::turn_off(dirs.clone(), Some(tailscale)));
     }
 }

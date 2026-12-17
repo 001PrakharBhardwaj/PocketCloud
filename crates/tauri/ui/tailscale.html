@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PocketCloud</title>
+  <link rel="stylesheet" href="setup.css">
+  <script src="tailscale.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Open from anywhere with Tailscale</h1>
+    <p id="problem" class="problem"></p>
+    <p><button type="button" id="link" class="primary" hidden>Open the link</button></p>
+    <p class="muted">Your files and settings are untouched. PocketCloud still works on this computer and at home as before.</p>
+    <p>
+      <button type="button" id="again">Try again</button>
+      <button type="button" id="back">Back to PocketCloud</button>
+    </p>
+    <p id="working" class="working" hidden>Asking Tailscale…</p>
+  </main>
+</body>
+</html>

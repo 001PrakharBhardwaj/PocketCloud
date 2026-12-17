@@ -12,28 +12,36 @@ device keeps each file, and you can open any file from any device.
 - **Offline-aware.** Files on a switched-off device stay in the library, marked unavailable, and come back when it reconnects.
 - **Your bytes never touch the server.** The coordinator only keeps the index. Files move directly between your devices.
 
-> Status: **Phase 2 in progress**: a working command-line version with folders, device
-> management, moving files between devices, self-checking storage and account security,
-> now with encrypted connections that work across networks and transfers that resume.
-> Mobile and desktop apps come next (see the [roadmap](#roadmap)).
+> Status: **Phase 3 nearly done**: a Windows app (which runs your cloud), an Android app
+> (a phone that stores files, joined with a QR code), and the iPhone in Safari, at home or,
+> over HTTPS with Tailscale, from anywhere. Encrypted connections across networks, transfers
+> that resume, photo previews, backups of the index, and reading files while the laptop is
+> off. Being tried on real devices now (see the [roadmap](#roadmap)).
 
 ## How it works
 
 ```
-                 ┌─────────────────────────────────┐
-                 │        COORDINATOR (server)      │
+                 ┌──────────────────────────────────┐
+                 │  COORDINATOR (on the laptop)     │
                  │  accounts · devices · file index │
                  │  online status · free space      │
                  │  transfer tickets · queued ops   │
-                 └──────▲──────────▲──────────▲─────┘
+                 └──────▲────────────────▲──────────┘
                         │  metadata only, never file bytes
-              ┌─────────┴─┐  ┌─────┴─────┐  ┌─┴─────────┐
-              │  laptop   │  │  android  │  │  iphone   │
-              │ browse    │  │ browse    │  │ browse    │
-              │ store     │  │ store     │  │ store     │
-              │ serve     │  │ serve     │  │ serve     │
-              └─────┬─────┘  └─────┬─────┘  └─────┬─────┘
-                    └───── direct device ↔ device ┘
+              ┌─────────┴─┐          ┌───┴───────┐
+              │  laptop   │          │  android  │
+              │ browse    │          │ browse    │
+              │ store     │          │ store     │
+              │ serve     │          │ serve     │
+              │ gateway ──┼──┐       └─────┬─────┘
+              └─────┬─────┘  │             │
+                    └────────┼─ direct device ↔ device
+                             │
+                     ┌───────┴──────┐  HTTPS via Tailscale
+                     │ iphone       │  (or plain HTTP at home)
+                     │ Safari only  │
+                     │ stores none  │
+                     └──────────────┘
 ```
 
 **Uploading** (`put photo.jpg --to android`):
@@ -119,7 +127,8 @@ installer (`pocketcloud-windows-installer`). It installs for your user, with no 
 rights, and on first start offers to **start your cloud on this computer** (it then runs the
 coordinator too) or **join** one with an invitation from another device. Afterwards it starts
 with Windows and runs in the background: its icon by the clock opens the window (the web
-interface), lets phones on your Wi-Fi open PocketCloud in their browser, and quits. Closing
+interface), lets phones on your Wi-Fi open PocketCloud in their browser, opens it from
+anywhere over HTTPS with [Tailscale](https://tailscale.com) (free; see below), and quits. Closing
 the window keeps it running. It isn't code-signed (that costs money every year), so Windows
 asks you to confirm the first start.
 
@@ -235,7 +244,20 @@ rename, move between folders or devices, and delete. Photos show as small previe
 list or a grid; the device storing a photo makes its preview (JPEG, PNG, GIF, WebP, BMP and
 TIFF for now), and the gateway keeps the ones it has shown, so they still appear while that
 device is offline. The Devices tab shows each device's storage. In Safari, *Share → Add to Home Screen* gives it an icon. It's plain HTTP, so use it
-only on a network you trust (your home Wi-Fi, or Tailscale when you're out).
+only on a network you trust (your home Wi-Fi).
+
+**HTTPS, from anywhere, with Tailscale.** In the Windows app, the tray menu's **Open from
+anywhere with Tailscale** has [Tailscale](https://tailscale.com) (free Personal plan) share the
+web interface at `https://<laptop>.<tailnet>.ts.net/`, with a real certificate, for your own
+devices only: install Tailscale on the laptop and the iPhone, signed in to the same account.
+The app runs `tailscale serve --bg http://127.0.0.1:8800` (the gateway itself stays on
+127.0.0.1, so it needs its port: if another program has it, the app says so), and turning it off
+runs `tailscale serve --https=443 off`, only if what Tailscale shares there is PocketCloud's
+(never `serve reset`). If something else is already shared at that address it is left alone.
+The first time, Tailscale may ask you to allow HTTPS for your tailnet: the app shows the link.
+That puts the laptop's Tailscale name in the public certificate logs; nothing else is
+published. Step by step: [the guide](docs/try-it-on-your-devices.md#2b-iphone-open-pocketcloud-in-safari-at-home-and-away-tailscale).
+Without the app: `tailscale serve --bg http://127.0.0.1:8800` next to `pocketcloud web`.
 
 Networking needs no setup. To change it on a device, use `pocketcloud network`:
 `--relay none` keeps traffic on your own network, `--relay <url>` uses your own
@@ -312,6 +334,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 - While the coordinator is off, a gateway shows a device's copies only to sign-ins the coordinator confirmed earlier belong to that device's account (remembered by hash for 30 days, forgotten at sign-out or as soon as the coordinator refuses them), and only for reading.
 - While the coordinator is off, a device reads from another with a read pass instead of a ticket: signed with its own key, for the one connection it makes (a pass that leaks is useless to anyone else), lasting a day, and for reading only. The storing device accepts it only from a device in its copy of your devices, and only for files its copy of the library says it stores. A device removed from the cloud drops out of the other devices' copies within seconds (while the coordinator is up), and forgets its own copies. A device that is lost while the coordinator is off can still read until the coordinator is back and you remove it.
 - Backups of the coordinator go only to the owner's devices (the owner's own machine runs the coordinator, so this is the same trust). They hold password hashes, never passwords, and the coordinator's key: anyone with a backup could run a coordinator that devices accept, so they're readable by the device's user only. Keep them private, like the key itself.
+- With **Open from anywhere with Tailscale**, the web interface is reachable over HTTPS by the devices in your Tailscale network only (Tailscale's encryption, then its HTTPS certificate); the gateway itself stays on 127.0.0.1. Tailscale's certificate puts the laptop's Tailscale name (not its files) in public certificate logs.
 - **Not yet:** encryption at rest (Phase 4). The coordinator's optional plain HTTP listener is unencrypted: keep it on `127.0.0.1` (the default) or a network you trust.
 
 ## Roadmap
@@ -321,7 +344,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off, QR-code invitations, the Windows app and the Android app done |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off; HTTPS for the gateway | done in code: web gateway and interface, photo previews, coordinator backups, reading while the coordinator is off, QR-code invitations, the Windows app, the Android app, HTTPS from anywhere with Tailscale; being tried on real devices |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

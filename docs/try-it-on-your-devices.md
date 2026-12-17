@@ -44,10 +44,39 @@ Everything is in `%LOCALAPPDATA%\app.pocketcloud`: `device` holds the files the
 laptop stores, and `coordinator` your cloud's index and its key. The phone keeps backups of
 the index (step 4), but don't delete that folder.
 
-**For the iPhone:** in the icon's menu, turn on **Let phones on this Wi-Fi open PocketCloud**.
-The menu then shows an address like `http://192.168.1.20:8800`: open it in Safari on the
-iPhone and sign in. (*Share → Add to Home Screen* gives it an icon.) It's plain HTTP, so only
-do this on your own Wi-Fi.
+## 2b. iPhone: open PocketCloud in Safari, at home and away (Tailscale)
+
+The iPhone doesn't store files: it opens your laptop's PocketCloud in Safari. The safe way,
+over HTTPS and from anywhere, is **Tailscale**: a free app (the free Personal plan is enough)
+that links your own devices privately, wherever they are. Only devices signed in to your
+Tailscale account can reach the address.
+
+1. **On the laptop:** install Tailscale from <https://tailscale.com/download> and sign in (with
+   Google, Microsoft, Apple or GitHub, for example).
+2. **On the iPhone:** install **Tailscale** from the App Store (free) and sign in with **the same
+   account**. Allow it to add a VPN configuration, and leave it connected.
+3. **On the laptop,** in PocketCloud's icon menu by the clock, turn on **Open from anywhere with
+   Tailscale**.
+   - The first time, PocketCloud may show a page saying Tailscale needs your permission to give
+     the laptop an HTTPS address. Click **Open the link**, sign in if asked, allow it (Tailscale
+     calls this enabling HTTPS / Serve for your tailnet), then click **Try again**. Allowing it
+     adds your laptop's Tailscale name (like `laptop.tail1234.ts.net`) to a public list of web
+     certificates that anyone can look up. No files, passwords or anything else is published.
+   - Any other problem (Tailscale not installed, not running, signed out, disconnected) is
+     explained on the same page, with what to do.
+4. The menu now shows **Anywhere: open https://laptop.tail1234.ts.net/** (yours has its own
+   name). Clicking it opens it on the laptop, to check.
+5. **On the iPhone,** open that address in Safari and sign in with your PocketCloud email and
+   password. *Share → Add to Home Screen* gives it an icon, like an app.
+
+It works at home and away (mobile data, another Wi-Fi), as long as Tailscale is connected on
+the iPhone and the laptop is on and awake. PocketCloud remembers the switch, and Tailscale keeps
+sharing the address after restarts. Turning the switch off removes PocketCloud's address from
+Tailscale, and only that (anything else you share with Tailscale stays).
+
+**Without Tailscale, at home only:** turn on **Let phones on this Wi-Fi open PocketCloud** in the
+icon's menu instead. The menu then shows an address like `http://192.168.1.20:8800` to open in
+Safari. It's plain HTTP (not encrypted), so only do this on your own Wi-Fi.
 
 ## 3. Laptop: the command line, for checking
 
@@ -150,7 +179,7 @@ laptop, checks it, and only then deletes the phone's copy.
   look after the laptop goes away can wait about 15 seconds before it uses the copy.
   The PocketCloud app on the phone does the same, once you've signed in to it while the
   laptop was on. The iPhone uses the laptop's gateway, so it
-  needs the laptop.
+  needs the laptop (and, away from home, Tailscale connected on both).
 - If the laptop sleeps, your cloud pauses with it. For testing, set the laptop to stay
   awake while plugged in.
 - PocketCloud writes what it does to

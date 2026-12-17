@@ -3,7 +3,8 @@
 # through first use: set up a cloud on the setup page with the keyboard, check
 # the cloud works, close the window (PocketCloud keeps running), start it a
 # second time (no second copy runs), and start it again later (straight to the
-# cloud). Screenshots go to .desktop-check/.
+# cloud, and Tailscale, here a stand-in, is told to share it again).
+# Screenshots go to .desktop-check/.
 #
 # Needs: xvfb openbox xdotool wmctrl imagemagick, and the libraries Tauri
 # builds against (libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
@@ -29,7 +30,7 @@ PIDS=()
 cleanup() { for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done; pkill -f "$BIN/pocketcloud-app" 2>/dev/null || true; }
 trap cleanup EXIT
 
-(cd "$ROOT" && cargo build --quiet -p pocketcloud-tauri -p pocketcloud)
+(cd "$ROOT" && cargo build --quiet -p pocketcloud-tauri -p pocketcloud -p pocketcloud-tests --bins)
 rm -rf "$CHECK" && mkdir -p "$CHECK/home"
 export HOME="$CHECK/home" XDG_DATA_HOME="$CHECK/home/.local/share" XDG_CONFIG_HOME="$CHECK/home/.config"
 export POCKETCLOUD_DATA="$CHECK/data"
@@ -102,9 +103,18 @@ eventually '[ "$(running)" = "$before" ]' 300 && pass "the second copy left" || 
 step "Stopped (as when the computer shuts down), then started again: straight to the cloud"
 pkill -f "^$BIN/pocketcloud-app"
 eventually '[ "$(running)" = 0 ]' || fail "didn't stop"
+# "Open from anywhere with Tailscale" was on: a stand-in Tailscale (the tray
+# menu itself isn't driven here) answers as a signed-in one would.
+grep -q '"tailscale": false' "$DATA/app.json" || fail "app.json has no Tailscale setting"
+sed -i.bak 's/"tailscale": false/"tailscale": true/' "$DATA/app.json"
+mkdir -p "$CHECK/tailscale"
+export POCKETCLOUD_TAILSCALE="$BIN/fake-tailscale" FAKE_TAILSCALE_DIR="$CHECK/tailscale"
 app
 eventually 'curl -sf http://127.0.0.1:8803/ >/dev/null' 150 && pass "running again, no setup" || fail "not running again"
 eventually '[ -n "$(window)" ]' && sleep 2 && shot 3-started-again
 "$BIN/pocketcloud" --home "$DEVICE" devices | grep -q "laptop.*online" && pass "back online" || fail "not back online"
+eventually 'grep -qx "serve --bg http://127.0.0.1:8803" "$CHECK/tailscale/calls" 2>/dev/null' 150 \
+  && pass "Tailscale was asked to share it at https://laptop.tail1234.ts.net/" || fail "Tailscale wasn't asked"
+grep -q reset "$CHECK/tailscale/calls" && fail "Tailscale was told to reset" || true
 
 printf '\n\033[1;32mThe desktop app works.\033[0m Screenshots are in %s\n' "$CHECK"
