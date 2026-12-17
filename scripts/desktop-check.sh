@@ -52,8 +52,13 @@ eventually 'wmctrl -m >/dev/null 2>&1' || fail "the window manager didn't start"
 app() { "$BIN/pocketcloud-app" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
 window() { xdotool search --onlyvisible --name '^PocketCloud$' 2>/dev/null | head -1; }
 shot() { import -window root "$CHECK/$1.png"; }
-# How much the screen varies (0 for a blank one): a drawn page has text and boxes.
-drawn() { import -window root "$CHECK/now.png" && [ "$(convert "$CHECK/now.png" -format '%[fx:standard_deviation>0.02]' info:)" = 1 ]; }
+# How much the window's inside varies (0 for a blank one): a drawn page has
+# text and boxes. Only the inside: the window manager's title bar alone varies.
+drawn() {
+  local id; id=$(window); [ -n "$id" ] || return 1
+  import -window "$id" "$CHECK/now.png" 2>/dev/null \
+    && [ "$(convert "$CHECK/now.png" -format '%[fx:standard_deviation>0.02]' info:)" = 1 ]
+}
 running() { pgrep -fc "^$BIN/pocketcloud-app" || true; }
 
 step "First start: the setup page"
@@ -68,7 +73,8 @@ step "Start a cloud on this computer, with the keyboard"
 xdotool windowactivate --sync "$(window)"
 xdotool windowfocus --sync "$(window)"
 sleep 0.5
-xdotool type --delay 15 "me@example.com"
+# The email field has the focus (autofocus); empty it in case it held anything.
+xdotool key ctrl+a; xdotool type --delay 15 "me@example.com"
 xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"
 xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"
 xdotool key Tab; xdotool key ctrl+a; xdotool type --delay 15 "laptop"

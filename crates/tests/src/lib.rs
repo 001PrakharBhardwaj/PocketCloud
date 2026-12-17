@@ -629,7 +629,8 @@ pub async fn beat(dev: &Device) -> Vec<PendingOp> {
 /// heartbeats from a thread of its own, so a busy test machine can't make it
 /// look offline between two steps of a test. Heartbeats only say it's there:
 /// the work queued for it stays queued until a test hands it out with
-/// [`beat`] and acknowledges it.
+/// [`beat`] and acknowledges it. Returns once the coordinator has had its
+/// first heartbeat: from then on it counts as online.
 pub fn keep_alive(dev: &Device) -> KeepAlive {
     let config = dev.home.load().expect("config");
     let key = transport::device_key(config.device.as_ref().expect("registered")).unwrap();
@@ -637,6 +638,7 @@ pub fn keep_alive(dev: &Device) -> KeepAlive {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = stop.clone();
     let api_config = config.clone();
+    let (first, first_beat) = std::sync::mpsc::channel::<()>();
     let thread = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -645,7 +647,7 @@ pub fn keep_alive(dev: &Device) -> KeepAlive {
         runtime.block_on(async move {
             let api = commands::user_client(&api_config).expect("client");
             while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                let _: anyhow::Result<HeartbeatResponse> = api
+                let beat: anyhow::Result<HeartbeatResponse> = api
                     .post(
                         "/api/devices/heartbeat",
                         &HeartbeatRequest {
@@ -656,10 +658,17 @@ pub fn keep_alive(dev: &Device) -> KeepAlive {
                         },
                     )
                     .await;
+                if beat.is_ok() {
+                    let _ = first.send(());
+                }
                 tokio::time::sleep(HEARTBEAT).await;
             }
         });
     });
+    // A slow first connection (busy CI machines) must not leave it offline
+    // for the test's next step.
+    let waited = tokio::task::block_in_place(|| first_beat.recv_timeout(Duration::from_secs(60)));
+    waited.expect("the device's first heartbeat");
     KeepAlive {
         stop,
         thread: Some(thread),
