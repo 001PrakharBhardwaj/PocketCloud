@@ -20,6 +20,8 @@ use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 /// Started by Windows at sign-in: stay in the notification area.
 const HIDDEN_ARG: &str = "--hidden";
 const WINDOW: &str = "main";
+/// Where to keep everything, instead of the usual app data folder.
+const DATA_VAR: &str = "POCKETCLOUD_DATA";
 
 struct Desktop {
     /// Held for as long as the app runs.
@@ -58,7 +60,12 @@ fn main() {
             start_again
         ])
         .setup(|app| {
-            let root = app.path().app_local_data_dir()?;
+            // `POCKETCLOUD_DATA` puts everything in another folder (a portable
+            // copy, or a check that sets up its own).
+            let root = match std::env::var_os(DATA_VAR) {
+                Some(folder) if !folder.is_empty() => std::path::PathBuf::from(folder),
+                _ => app.path().app_local_data_dir()?,
+            };
             let dirs = AppDirs::new(root);
             // Another copy runs (and was asked to show itself, where the
             // single-instance plugin works): never run a second one.

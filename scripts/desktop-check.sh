@@ -20,6 +20,7 @@ fail() {
   # What the app said, to see why.
   echo "--- the app's output"; tail -40 "$CHECK/app.log" 2>/dev/null || true
   echo "--- its log"; tail -40 "${DATA:-/nonexistent}/logs/pocketcloud.log" 2>/dev/null || true
+  echo "--- its files"; find "$CHECK" -maxdepth 4 -not -path '*/WebKit*' 2>/dev/null | head -60 || true
   exit 1
 }
 eventually() { for _ in $(seq "${2:-100}"); do if eval "$1"; then return 0; fi; sleep 0.2; done; return 1; }
@@ -31,7 +32,8 @@ trap cleanup EXIT
 (cd "$ROOT" && cargo build --quiet -p pocketcloud-desktop -p pocketcloud)
 rm -rf "$CHECK" && mkdir -p "$CHECK/home"
 export HOME="$CHECK/home" XDG_DATA_HOME="$CHECK/home/.local/share" XDG_CONFIG_HOME="$CHECK/home/.config"
-DATA="$XDG_DATA_HOME/app.pocketcloud.desktop"
+export POCKETCLOUD_DATA="$CHECK/data"
+DATA="$POCKETCLOUD_DATA"
 # Everything stays on this machine: no relays; any free ports.
 mkdir -p "$DATA"
 cat >"$DATA/app.json" <<'JSON'

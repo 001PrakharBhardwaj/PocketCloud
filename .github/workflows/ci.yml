@@ -54,6 +54,7 @@ jobs:
           name: web-check
           path: .web-check/*.png
           if-no-files-found: ignore
+          include-hidden-files: true
       - name: Desktop app in a virtual display
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -66,3 +67,4 @@ jobs:
           name: desktop-check
           path: .desktop-check/*.png
           if-no-files-found: ignore
+          include-hidden-files: true
