@@ -23,7 +23,10 @@ pub const EMAIL: &str = "me@example.com";
 /// Devices send heartbeats this often in tests.
 pub const HEARTBEAT: Duration = Duration::from_millis(150);
 /// Devices count as offline after this many seconds of silence in tests.
-pub const OFFLINE_AFTER_SECS: i64 = 2;
+/// Long enough that a slow CI machine (or a test driving a device by hand,
+/// with no heartbeats in between) doesn't make a device look offline by
+/// accident; devices that stop cleanly say so at once anyway.
+pub const OFFLINE_AFTER_SECS: i64 = 5;
 
 /// The test coordinator checks this often whether it needs a new backup.
 pub const BACKUP_CHECK: Duration = Duration::from_millis(200);
