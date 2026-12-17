@@ -7,7 +7,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pocketcloud-app = { path = "../app" }
 pocketcloud = { path = "../node" }
 pocketcloud-coordinator = { path = "../coordinator" }
 pocketcloud-net = { workspace = true }
@@ -22,3 +21,6 @@ tokio = { workspace = true }
 iroh = { workspace = true }
 image = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = ["sqlite", "runtime-tokio"] }
+
+[dev-dependencies]
+pocketcloud-app = { path = "../app" }

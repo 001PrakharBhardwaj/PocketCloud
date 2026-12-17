@@ -46,7 +46,8 @@ export WEBKIT_DISABLE_DMABUF_RENDERER=1
 Xvfb "$DISPLAY" -screen 0 1280x900x24 >/dev/null 2>&1 & PIDS+=($!)
 sleep 1
 openbox >/dev/null 2>&1 & PIDS+=($!)
-sleep 1
+# Windows are focused and closed through the window manager: wait until it answers.
+eventually 'wmctrl -m >/dev/null 2>&1' || fail "the window manager didn't start"
 app() { "$BIN/pocketcloud-desktop" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
 window() { xdotool search --onlyvisible --name '^PocketCloud$' 2>/dev/null | head -1; }
 shot() { import -window root "$CHECK/$1.png"; }
@@ -64,6 +65,8 @@ pass "the setup page is shown"
 
 step "Start a cloud on this computer, with the keyboard"
 xdotool windowactivate --sync "$(window)"
+xdotool windowfocus --sync "$(window)"
+sleep 0.5
 xdotool type --delay 15 "me@example.com"
 xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"
 xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"

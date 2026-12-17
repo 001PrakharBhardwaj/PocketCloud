@@ -4323,7 +4323,6 @@ name = "pocketcloud-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "pocketcloud",
  "pocketcloud-app",
  "pocketcloud-net",
  "serde",
