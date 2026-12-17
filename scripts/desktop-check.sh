@@ -15,7 +15,13 @@ CHECK="$ROOT/.desktop-check"
 BIN="$ROOT/target/debug"
 step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
 pass() { printf '\033[1;32m   PASS\033[0m %s\n' "$*"; }
-fail() { printf '\033[1;31m   FAIL\033[0m %s\n' "$*"; exit 1; }
+fail() {
+  printf '\033[1;31m   FAIL\033[0m %s\n' "$*"
+  # What the app said, to see why.
+  echo "--- the app's output"; tail -40 "$CHECK/app.log" 2>/dev/null || true
+  echo "--- its log"; tail -40 "${DATA:-/nonexistent}/logs/pocketcloud.log" 2>/dev/null || true
+  exit 1
+}
 eventually() { for _ in $(seq "${2:-100}"); do if eval "$1"; then return 0; fi; sleep 0.2; done; return 1; }
 
 PIDS=()
@@ -33,6 +39,8 @@ cat >"$DATA/app.json" <<'JSON'
 JSON
 
 export DISPLAY=:97
+# A virtual display has no GPU: WebKitGTK draws without DMA-BUF there.
+export WEBKIT_DISABLE_DMABUF_RENDERER=1
 Xvfb "$DISPLAY" -screen 0 1280x900x24 >/dev/null 2>&1 & PIDS+=($!)
 sleep 1
 openbox >/dev/null 2>&1 & PIDS+=($!)
@@ -44,7 +52,7 @@ running() { pgrep -fc "^$BIN/pocketcloud-desktop" || true; }
 
 step "First start: the setup page"
 app
-eventually '[ -n "$(window)" ]' || fail "no window"
+eventually '[ -n "$(window)" ]' 300 || fail "no window"
 sleep 2
 shot 1-setup
 pass "the setup page is shown"
