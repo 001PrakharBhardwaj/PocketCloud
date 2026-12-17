@@ -13,7 +13,7 @@ use pocketcloud_proto::*;
 use std::time::Duration;
 use uuid::Uuid;
 
-fn too_many(wait: Duration, what: &str) -> AppError {
+pub(crate) fn too_many(wait: Duration, what: &str) -> AppError {
     AppError::new(
         StatusCode::TOO_MANY_REQUESTS,
         format!("{what}. Try again in {}", human_wait(wait)),

@@ -211,6 +211,119 @@ pub async fn change_password(
     Ok(())
 }
 
+/// An invitation for a new device: a link (shown as a QR code too).
+#[derive(Debug, Clone)]
+pub struct Invitation {
+    pub link: String,
+    pub expires_in: u64,
+}
+
+/// Ask the coordinator for an invitation, as `api` (a signed-in browser or
+/// device) of the cloud at `server`.
+pub async fn make_invitation(api: &Coordinator, server: &str) -> anyhow::Result<Invitation> {
+    if !pocketcloud_net::is_cloud_address(server) {
+        bail!(
+            "invitations need your cloud address (pocketcloud://…), but this device reaches the \
+             coordinator at {server}. Sign in with the cloud address the coordinator shows"
+        );
+    }
+    let addr = pocketcloud_net::parse_cloud_address(server)?;
+    let code: PairingCode = api.post_empty("/api/pairings").await?;
+    Ok(Invitation {
+        link: pocketcloud_net::format_pairing_link(&addr, &code.code),
+        expires_in: code.expires_in,
+    })
+}
+
+/// Show an invitation for a new device to join this cloud.
+pub async fn invite(home: &Home) -> anyhow::Result<()> {
+    let config = home.load()?;
+    let invitation = make_invitation(&user_client(&config)?, &config.server).await?;
+    println!("{}", crate::qr::terminal(&invitation.link)?);
+    println!("To add a device to your cloud, scan this code with it, or run this on it:\n");
+    println!(
+        "  pocketcloud pair '{}' --name <a name for it>\n",
+        invitation.link
+    );
+    println!(
+        "It works once, for the next {}. Anyone who has it can add a device to your cloud \
+         until then, so only show it to your own devices.",
+        human_duration(invitation.expires_in as i64)
+    );
+    Ok(())
+}
+
+/// Join a cloud with an invitation from one of its devices.
+pub async fn pair(
+    home: &Home,
+    link: String,
+    name: String,
+    platform: String,
+    quota: String,
+) -> anyhow::Result<()> {
+    // A first start on this device has no settings yet; damaged ones aren't replaced.
+    let mut config = match home.config_path().exists() {
+        true => home.load()?,
+        false => Config::default(),
+    };
+    if let Some(d) = &config.device {
+        bail!(
+            "this device has already joined a cloud, as '{}'. To join another, remove it from \
+             that one first (`pocketcloud device remove this`)",
+            d.name
+        );
+    }
+    let (addr, code) = pocketcloud_net::parse_pairing_link(&link)?;
+    let server = pocketcloud_net::format_cloud_address(&addr);
+    validate_device_name(&name).map_err(anyhow::Error::msg)?;
+    let quota_bytes = parse_quota(&quota)?;
+    let node_key = transport::new_node_key();
+    let node_id = transport::node_id_of(&transport::parse_key(&node_key)?);
+    let resp: RegisterDeviceResponse = Coordinator::new(&server, None)
+        .post(
+            "/api/pairings/redeem",
+            &PairRequest {
+                code,
+                name: name.clone(),
+                platform,
+                quota_bytes,
+                node_id,
+            },
+        )
+        .await?;
+    if config.server != server {
+        // A sign-in for some other cloud is no use here.
+        config.user_token = None;
+    }
+    config.server = server;
+    config.device = Some(DeviceConfig {
+        id: resp.device_id,
+        token: resp.device_token,
+        name: name.clone(),
+        node_key: Some(node_key),
+    });
+    joined(home, &mut config, &name, quota_bytes)
+}
+
+/// Save a device that just joined, and tell the user.
+fn joined(home: &Home, config: &mut Config, name: &str, quota_bytes: u64) -> anyhow::Result<()> {
+    home.save(config)?;
+    // Files left from an earlier registration don't belong to this one: set them aside.
+    if let Some(dir) = home.quarantine_blobs()? {
+        println!(
+            "Files left from an earlier registration were moved to {}.",
+            dir.display()
+        );
+    }
+    home.ensure_dirs()?;
+    println!(
+        "'{name}' joined your cloud, lending {} of storage.",
+        human_bytes(quota_bytes)
+    );
+    println!("Start it with `pocketcloud serve`.");
+    Ok(())
+}
+
 pub async fn register(home: &Home, name: String, platform: String, quota: String) -> anyhow::Result<()> {
     let mut config = home.load()?;
     if let Some(d) = &config.device {
@@ -241,21 +354,7 @@ pub async fn register(home: &Home, name: String, platform: String, quota: String
     });
     // The device now signs in with its own token; the coordinator retired the session.
     config.user_token = None;
-    home.save(&config)?;
-    // Files left from an earlier registration don't belong to this one: set them aside.
-    if let Some(dir) = home.quarantine_blobs()? {
-        println!(
-            "Files left from an earlier registration were moved to {}.",
-            dir.display()
-        );
-    }
-    home.ensure_dirs()?;
-    println!(
-        "'{name}' joined your cloud, lending {} of storage.",
-        human_bytes(quota_bytes)
-    );
-    println!("Start it with `pocketcloud serve`.");
-    Ok(())
+    joined(home, &mut config, &name, quota_bytes)
 }
 
 fn parse_quota(quota: &str) -> anyhow::Result<u64> {

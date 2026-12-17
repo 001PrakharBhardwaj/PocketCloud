@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Drives the web interface in a real browser (Chromium, via Playwright):
 # sign in, make a folder, upload to a chosen device, view, rename, move,
-# store elsewhere, delete, carry on while the coordinator is off, sign out.
+# store elsewhere, delete, add a device with an invitation, carry on while the
+# coordinator is off, sign out.
 # Screenshots go to .web-check/.
 #
 # Needs Node.js and Playwright with Chromium:
@@ -66,5 +67,8 @@ chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.
 open(sys.argv[1], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 PY
 
+# The check pairs a new device with the invitation the page shows.
+pc tablet network --relay none --bind 127.0.0.1:0 >/dev/null
+export PC_BIN="$BIN/pocketcloud"
 NODE_PATH="$ROOT/scripts/web-check/node_modules${NODE_PATH:+:$NODE_PATH}" \
   node "$ROOT/scripts/web-check/check.js" http://127.0.0.1:8801 "$CHECK"

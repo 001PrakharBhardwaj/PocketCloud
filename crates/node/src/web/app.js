@@ -197,7 +197,7 @@ function renderMode() {
       `(up to date as of ${ago(state.copyAsOf)}). Files on your other devices open if those ` +
       `devices are on. Changes are paused until the coordinator is back.`;
   }
-  for (const id of ["upload", "new-folder"]) $(id).disabled = copy;
+  for (const id of ["upload", "new-folder", "add-device"]) $(id).disabled = copy;
 }
 
 // ---------- the library ----------
@@ -375,6 +375,36 @@ async function openFile(id) {
     media.append(player);
   } else if (k === "pdf" || k === "text") {
     media.append(el("a", { href: src, target: "_blank", rel: "noopener", className: "button", style: { margin: "16px" } }, "Open in a new tab"));
+  }
+}
+
+// ---------- adding a device ----------
+
+let inviteUrl = null;
+
+async function openInvite() {
+  const data = await attempt(() => api("POST", "/gateway/invite"));
+  if (!data) return;
+  // The code is drawn by the gateway; shown as an image, never as page markup.
+  if (inviteUrl) URL.revokeObjectURL(inviteUrl);
+  inviteUrl = URL.createObjectURL(new Blob([data.svg], { type: "image/svg+xml" }));
+  $("invite-qr").src = inviteUrl;
+  $("invite-link").value = data.link;
+  $("invite-note").textContent =
+    `It works once, for the next ${Math.round(data.expires_in / 60)} minutes. Anyone who has it ` +
+    `can add a device to your cloud until then, so only show it to your own devices.`;
+  $("invite").showModal();
+}
+
+async function copyInvite() {
+  const field = $("invite-link");
+  field.select();
+  try {
+    await navigator.clipboard.writeText(field.value);
+    toast("Link copied");
+  } catch {
+    // No clipboard access (plain HTTP from another device): the link is selected to copy by hand.
+    toast("Selected: copy it from the field");
   }
 }
 
@@ -643,6 +673,17 @@ function wire() {
   $("viewer-relocate").addEventListener("click", relocateFile);
   $("viewer-delete").addEventListener("click", deleteFile);
   $("viewer").addEventListener("close", closeViewer);
+  $("add-device").addEventListener("click", openInvite);
+  $("invite-copy").addEventListener("click", copyInvite);
+  // Once closed, the invitation isn't left on screen.
+  $("invite").addEventListener("close", () => {
+    $("invite-qr").removeAttribute("src");
+    $("invite-link").value = "";
+    if (inviteUrl) URL.revokeObjectURL(inviteUrl);
+    inviteUrl = null;
+    // A device that just joined shows up.
+    refresh().catch(() => {});
+  });
   for (const button of document.querySelectorAll("[data-close]")) {
     button.addEventListener("click", () => button.closest("dialog").close());
   }

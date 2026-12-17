@@ -202,6 +202,29 @@ impl Cloud {
         }
     }
 
+    /// A new device that joins with an invitation `link` (not started), or
+    /// why it couldn't.
+    pub async fn try_pair(&self, name: &str, link: &str) -> anyhow::Result<Device> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let home = Home::new(Some(dir.path().to_path_buf())).unwrap();
+        // Only the network settings: tests stay on this machine.
+        home.save(&pocketcloud::config::Config {
+            network: local_network(),
+            ..Default::default()
+        })
+        .unwrap();
+        commands::pair(&home, link.into(), name.into(), "test".into(), "1GB".into()).await?;
+        Ok(Device {
+            name: name.into(),
+            home,
+            dir,
+            inventory_interval: Duration::from_secs(3600),
+            fetch_patience: NodeOptions::default().fetch_patience,
+            running: None,
+            cloud_url: self.url.clone(),
+        })
+    }
+
     /// An API client acting as the account owner.
     pub async fn owner(&self) -> Coordinator {
         let api = Coordinator::new(&self.url, None);
@@ -698,5 +721,11 @@ impl Browser {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let v: serde_json::Value = resp.json().await.unwrap();
         v["key"].as_str().unwrap().to_string()
+    }
+}
+
+impl std::fmt::Debug for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Device({})", self.name)
     }
 }

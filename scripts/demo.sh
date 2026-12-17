@@ -204,6 +204,16 @@ pc visitor sessions
 pc visitor logout
 pc laptop devices >/dev/null && pass "devices keep working with their own keys" || fail "device lost access"
 
+step "A tablet joins with an invitation: no address or password typed"
+INVITE=$(pc laptop invite)
+LINK=$(echo "$INVITE" | grep -o "pocketcloud://[^']*pair=[0-9a-f]*" | head -1)
+[ -n "$LINK" ] && pass "the laptop shows a QR code and a link that works once, for 10 minutes" || fail "no invitation"
+pc tablet network --relay none --bind 127.0.0.1:0 >/dev/null
+pc tablet pair "$LINK" --name tablet --platform android --quota 1GB
+pc laptop devices | grep -q tablet && pass "the tablet is one of your devices" || fail "tablet missing"
+if out=$(pc visitor2 pair "$LINK" --name second-try 2>&1); then fail "an invitation should work once"; fi
+echo "   $out"; pass "the same invitation can't be used twice"
+
 step "Every device has its own network identity; connections must prove it"
 ids=$(for d in laptop android iphone; do sed -n 's/^  device identity *//p' "$DEMO/$d.log"; done)
 echo "$ids" | sed 's/^/   /'

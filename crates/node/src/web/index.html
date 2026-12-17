@@ -50,6 +50,12 @@
 
     <!-- Devices -->
     <section id="devices" hidden>
+      <div class="toolbar">
+        <span></span>
+        <div class="actions">
+          <button type="button" id="add-device" class="primary">Add a device</button>
+        </div>
+      </div>
       <ul id="device-list" class="devices"></ul>
     </section>
   </main>
@@ -87,6 +93,22 @@
       <button type="submit" class="primary">Upload</button>
     </form>
     <ul id="upload-progress" class="progress-list"></ul>
+  </dialog>
+
+  <!-- Inviting a new device -->
+  <dialog id="invite" class="sheet">
+    <div class="sheet-head">
+      <h2>Add a device</h2>
+      <button type="button" class="close" data-close aria-label="Close">✕</button>
+    </div>
+    <p class="muted">Scan this code with the new device. Or, on it, run
+      <code>pocketcloud pair '&lt;link&gt;' --name &lt;a name for it&gt;</code> with this link:</p>
+    <img id="invite-qr" class="qr" alt="Invitation QR code">
+    <input id="invite-link" type="text" readonly aria-label="Invitation link">
+    <div class="sheet-actions">
+      <button type="button" id="invite-copy">Copy link</button>
+    </div>
+    <p id="invite-note" class="muted"></p>
   </dialog>
 
   <!-- Choosing a folder or device -->

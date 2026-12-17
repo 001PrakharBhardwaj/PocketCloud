@@ -70,6 +70,22 @@ enum Cmd {
         #[arg(long, default_value = "10GB")]
         quota: String,
     },
+    /// Show an invitation (a QR code and a link) for adding another device to
+    /// your cloud without typing its address or your password.
+    Invite,
+    /// Join a cloud with an invitation from one of its devices.
+    Pair {
+        /// The invitation link (pocketcloud://…pair=…), as `pocketcloud invite` shows it.
+        link: String,
+        /// A name you'll recognise, like "laptop" or "android".
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = std::env::consts::OS)]
+        platform: String,
+        /// How much of this device's storage to lend to the cloud (e.g. 50GB). Use 0 for browse-only.
+        #[arg(long, default_value = "10GB")]
+        quota: String,
+    },
     /// Run this device's storage node so it can store and serve files.
     Serve,
     /// Open PocketCloud in a web browser: serve the web interface here, for
@@ -236,6 +252,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             platform,
             quota,
         } => commands::register(&home, name, platform, quota).await,
+        Cmd::Invite => commands::invite(&home).await,
+        Cmd::Pair {
+            link,
+            name,
+            platform,
+            quota,
+        } => commands::pair(&home, link, name, platform, quota).await,
         Cmd::Serve => node::run(home.clone(), home.load()?, NodeOptions::default()).await,
         Cmd::Web { listen } => commands::web(&home, listen).await,
         Cmd::Network { relay, bind } => commands::network(&home, relay, bind),

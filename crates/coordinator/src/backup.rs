@@ -26,7 +26,7 @@ const LATEST: &str = "latest.pcbackup";
 const FORMAT: i64 = 1;
 
 /// Tables that only hold short-lived permissions: not backed up.
-const SKIPPED_TABLES: &[&str] = &["tickets", "preview_tickets", "sqlite_sequence"];
+const SKIPPED_TABLES: &[&str] = &["tickets", "preview_tickets", "pairings", "sqlite_sequence"];
 
 /// Columns that change all the time without changing anything that matters
 /// for a restore (presence, activity times). They don't trigger a new snapshot.

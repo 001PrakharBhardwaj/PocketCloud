@@ -92,6 +92,8 @@ pub const COPY_HEADER: &str = "x-pocketcloud-copy";
 
 pub struct Gateway {
     coordinator: Coordinator,
+    /// The cloud address, as this device's settings have it (for invitations).
+    server: String,
     /// The gateway's own network identity, for fetching and sending files.
     endpoint: Endpoint,
     /// Uploads from browsers wait here while they are hashed and sent on.
@@ -159,6 +161,7 @@ impl Gateway {
         };
         Ok(Arc::new(Self {
             coordinator: Coordinator::new(&config.server, None),
+            server: config.server.clone(),
             endpoint: transport::client_endpoint(&config.network).await?,
             holding,
             media_keys: Mutex::new(HashMap::new()),
@@ -177,6 +180,7 @@ impl Gateway {
             .route("/app.css", get(style))
             .route("/api/{*path}", any(forward))
             .route("/gateway/media-key", post(media_key))
+            .route("/gateway/invite", post(invite))
             .route(
                 "/files",
                 post(upload).layer(axum::extract::DefaultBodyLimit::disable()),
@@ -781,6 +785,51 @@ async fn media_key(
     Ok(Json(
         serde_json::json!({ "key": key, "expires_in": MEDIA_KEY_LIFETIME.as_secs() }),
     ))
+}
+
+/// An invitation for a new device: the link, and its QR code as SVG.
+async fn invite(
+    State(gw): State<Arc<Gateway>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, Failure> {
+    if bearer(&headers).is_none() {
+        return Err(Failure(StatusCode::UNAUTHORIZED, "sign in first".into()));
+    }
+    let paused = || {
+        Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Can't reach the coordinator, so no invitation can be made right now: try again once it's back."
+                .into(),
+        )
+    };
+    if gw.hold_off() {
+        return Err(paused());
+    }
+    let api = gw.acting_for(&headers, None)?;
+    let invitation = match crate::commands::make_invitation(&api, &gw.server).await {
+        Ok(invitation) => {
+            gw.heard(true);
+            invitation
+        }
+        Err(e) if unreachable(&e) && pocketcloud_net::is_cloud_address(&gw.server) => {
+            gw.heard(false);
+            return Err(paused());
+        }
+        Err(e) => {
+            return Err(match crate::api::failure_status(&e) {
+                Some(_) => e.into(),
+                // Not the coordinator's answer: a plain explanation.
+                None => Failure(StatusCode::CONFLICT, format!("{e:#}")),
+            });
+        }
+    };
+    let svg = crate::qr::svg(&invitation.link)
+        .map_err(|e| Failure(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(serde_json::json!({
+        "link": invitation.link,
+        "svg": svg,
+        "expires_in": invitation.expires_in,
+    })))
 }
 
 // ---------- downloads ----------

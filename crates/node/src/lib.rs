@@ -11,4 +11,5 @@ pub mod copies;
 pub mod gateway;
 pub mod node;
 pub mod preview;
+pub mod qr;
 pub mod transport;

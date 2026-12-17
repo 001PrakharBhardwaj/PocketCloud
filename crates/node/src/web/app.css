@@ -148,6 +148,9 @@ dialog::backdrop { background: rgb(15 23 42 / .55); }
 
 fieldset { border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; margin: 12px 0; }
 legend { font-size: 14px; color: var(--muted); padding: 0 4px; }
+.qr { display: block; width: min(260px, 70vw); height: auto; margin: 8px auto 12px; border-radius: 8px; }
+#invite-link { width: 100%; margin-bottom: 10px; font-family: ui-monospace, monospace; font-size: 12px; }
+code { font-family: ui-monospace, monospace; font-size: 13px; overflow-wrap: anywhere; }
 .targets { display: grid; gap: 6px; max-height: 45vh; overflow: auto; }
 .target { display: flex; align-items: center; gap: 10px; margin: 0; padding: 8px; border-radius: 10px; color: var(--ink); font-size: 15px; }
 .target:has(input:disabled) { opacity: .5; }

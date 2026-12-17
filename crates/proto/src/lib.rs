@@ -81,6 +81,30 @@ pub struct RegisterDeviceRequest {
     pub node_id: String,
 }
 
+/// How long an invitation to add a device works.
+pub const PAIRING_SECS: u64 = 10 * 60;
+
+/// An invitation to add a device to the account: a single-use code. Shown on
+/// the inviting device as a link (the cloud address plus `pair=<code>`, see
+/// `pocketcloud_net::format_pairing_link`) and as a QR code of that link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingCode {
+    pub code: String,
+    /// Seconds until it stops working.
+    pub expires_in: u64,
+}
+
+/// Join the account an invitation is from (no sign-in needed: the code is
+/// the permission). Answered like [`RegisterDeviceRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub code: String,
+    pub name: String,
+    pub platform: String,
+    pub quota_bytes: u64,
+    pub node_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterDeviceResponse {
     pub device_id: String,

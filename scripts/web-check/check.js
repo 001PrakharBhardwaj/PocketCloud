@@ -5,6 +5,7 @@
 "use strict";
 
 const { chromium } = require("playwright");
+const { execFileSync } = require("node:child_process");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -141,6 +142,26 @@ async function main() {
   assert.equal(await page.locator("#device-list .device").count(), 2);
   assert.match(await page.textContent("#device-list"), /online/);
   await shot("5-devices");
+
+  step("Add a device with an invitation");
+  await page.click("#add-device");
+  await page.locator("#invite[open]").waitFor();
+  await page.waitForFunction(() => {
+    const i = document.querySelector("#invite-qr");
+    return i && i.complete && i.naturalWidth > 0;
+  });
+  const link = await page.inputValue("#invite-link");
+  assert.match(link, /^pocketcloud:\/\/[0-9a-f]{64}\?.*pair=[0-9a-f]{64}$/);
+  assert.match(await page.textContent("#invite-note"), /works once, for the next 10 minutes/);
+  await shot("8-invite");
+  // The new device joins with the link from the page.
+  const joined = execFileSync(process.env.PC_BIN, ["--home", path.join(work, "tablet"), "pair", link, "--name", "tablet"], { encoding: "utf8" });
+  assert.match(joined, /'tablet' joined your cloud/);
+  await page.click("#invite .close");
+  // The invitation isn't left on the page.
+  await page.waitForFunction(() => document.querySelector("#invite-link").value === "" && !document.querySelector("#invite-qr").src);
+  await page.waitForFunction(() => document.querySelectorAll("#device-list .device").length === 3);
+  assert.match(await page.textContent("#device-list"), /tablet/);
   await page.click(".tab[data-view=files]");
 
   step("Delete the folder, then the photo (cancelling once)");

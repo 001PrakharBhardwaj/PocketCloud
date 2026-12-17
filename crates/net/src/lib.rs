@@ -219,9 +219,69 @@ pub fn parse_cloud_address(text: &str) -> anyhow::Result<EndpointAddr> {
     Ok(EndpointAddr::from_parts(id, addrs))
 }
 
+/// An invitation link: a cloud address with `pair=<code>` added. Anything
+/// that reads cloud addresses reads it as the cloud address alone.
+pub fn format_pairing_link(addr: &EndpointAddr, code: &str) -> String {
+    let address = format_cloud_address(addr);
+    let mut url = url::Url::parse(&address).expect("valid url");
+    url.query_pairs_mut().append_pair("pair", code);
+    url.to_string()
+}
+
+/// Read an invitation link: the cloud address it names, and the code.
+pub fn parse_pairing_link(text: &str) -> anyhow::Result<(EndpointAddr, String)> {
+    let addr = parse_cloud_address(text)?;
+    let url = url::Url::parse(text.trim()).context("not a valid link")?;
+    let code = url
+        .query_pairs()
+        .find(|(key, _)| key == "pair")
+        .map(|(_, code)| code.into_owned())
+        .filter(|code| !code.is_empty())
+        .context(
+            "this is a cloud address, not an invitation: make an invitation on a device that's \
+             signed in (`pocketcloud invite`, or Add a device in the web interface)",
+        )?;
+    Ok((addr, code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_links_round_trip() {
+        let id = SecretKey::generate().public();
+        let addr = EndpointAddr::from_parts(
+            id,
+            [
+                TransportAddr::Relay(RelayUrl::from_str("https://euw1-1.relay.n0.iroh.link./").unwrap()),
+                TransportAddr::Ip("192.168.1.20:7070".parse().unwrap()),
+            ],
+        );
+        let link = format_pairing_link(&addr, "c0ffee");
+        assert!(link.starts_with(&format_cloud_address(&addr)), "{link}");
+        assert_eq!(
+            parse_pairing_link(&link).unwrap(),
+            (addr.clone(), "c0ffee".to_string())
+        );
+        // It still works as the cloud address.
+        assert_eq!(parse_cloud_address(&link).unwrap(), addr);
+        let bare = EndpointAddr::new(id);
+        let link = format_pairing_link(&bare, "abc");
+        assert_eq!(link, format!("pocketcloud://{id}?pair=abc"));
+        assert_eq!(
+            parse_pairing_link(&format!(" {link}\n")).unwrap(),
+            (bare, "abc".into())
+        );
+        // A cloud address alone isn't an invitation.
+        let msg = format!(
+            "{:#}",
+            parse_pairing_link(&format_cloud_address(&addr)).unwrap_err()
+        );
+        assert!(msg.contains("not an invitation"), "{msg}");
+        assert!(parse_pairing_link(&format!("pocketcloud://{id}?pair=")).is_err());
+        assert!(parse_pairing_link("http://example.com/?pair=abc").is_err());
+    }
 
     #[test]
     fn cloud_addresses_round_trip() {

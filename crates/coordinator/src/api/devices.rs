@@ -124,39 +124,9 @@ pub(crate) async fn register_device(
     user: UserCtx,
     Json(req): Json<RegisterDeviceRequest>,
 ) -> AppResult<Json<RegisterDeviceResponse>> {
-    validate_device_name(&req.name).map_err(AppError::bad_request)?;
-    check_node_id(&req.node_id)?;
-    if req.quota_bytes > i64::MAX as u64 {
-        return Err(AppError::bad_request("quota too large"));
-    }
-    let device_id = Uuid::new_v4().to_string();
-    let token = auth::new_token();
+    check_new_device(&req)?;
     let mut tx = crate::write_tx(&st.pool).await?;
-    let res = sqlx::query(
-        "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, node_id, quota_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)",
-    )
-    .bind(&device_id)
-    .bind(&user.user_id)
-    .bind(&req.name)
-    .bind(req.platform.trim())
-    .bind(auth::hash_token(&token))
-    .bind(&req.node_id)
-    .bind(req.quota_bytes as i64)
-    .bind(now_secs())
-    .execute(&mut *tx)
-    .await;
-    match res {
-        Err(e) if is_unique_violation(&e) => {
-            let msg = e.to_string();
-            if msg.contains("node_id") {
-                return Err(AppError::conflict("this device is already part of a cloud"));
-            }
-            return Err(name_taken(&req.name));
-        }
-        Err(e) => return Err(e.into()),
-        Ok(_) => {}
-    }
+    let response = insert_device(&mut tx, &user.user_id, &req).await?;
     // From now on the device signs in with its own token, which `device remove`
     // can revoke. The session used to register it is no longer needed.
     if let Some(session) = &user.session_hash {
@@ -167,10 +137,55 @@ pub(crate) async fn register_device(
     }
     tx.commit().await?;
     tracing::info!(device = %req.name, "device registered");
-    Ok(Json(RegisterDeviceResponse {
-        device_id,
-        device_token: token,
-    }))
+    Ok(Json(response))
+}
+
+/// Check what a new device says about itself.
+pub(crate) fn check_new_device(req: &RegisterDeviceRequest) -> AppResult<()> {
+    validate_device_name(&req.name).map_err(AppError::bad_request)?;
+    check_node_id(&req.node_id)?;
+    if req.quota_bytes > i64::MAX as u64 {
+        return Err(AppError::bad_request("quota too large"));
+    }
+    Ok(())
+}
+
+/// Add a device to `user_id`'s account, with a new token of its own.
+pub(crate) async fn insert_device(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    req: &RegisterDeviceRequest,
+) -> AppResult<RegisterDeviceResponse> {
+    let device_id = Uuid::new_v4().to_string();
+    let token = auth::new_token();
+    let res = sqlx::query(
+        "INSERT INTO devices (id, user_id, name, platform, token_hash, endpoint, node_id, quota_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)",
+    )
+    .bind(&device_id)
+    .bind(user_id)
+    .bind(&req.name)
+    .bind(req.platform.trim())
+    .bind(auth::hash_token(&token))
+    .bind(&req.node_id)
+    .bind(req.quota_bytes as i64)
+    .bind(now_secs())
+    .execute(&mut *conn)
+    .await;
+    match res {
+        Err(e) if is_unique_violation(&e) => {
+            let msg = e.to_string();
+            if msg.contains("node_id") {
+                return Err(AppError::conflict("this device is already part of a cloud"));
+            }
+            Err(name_taken(&req.name))
+        }
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(RegisterDeviceResponse {
+            device_id,
+            device_token: token,
+        }),
+    }
 }
 
 /// Rename a device or change how much storage it lends to the cloud.

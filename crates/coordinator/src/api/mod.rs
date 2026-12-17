@@ -10,6 +10,7 @@ mod devices;
 mod files;
 mod folders;
 mod inventory;
+mod pairings;
 mod previews;
 mod relocations;
 
@@ -48,6 +49,8 @@ pub fn router(state: AppState) -> Router {
             post(previews::create_preview_ticket),
         )
         .route("/api/devices/heartbeat", post(devices::heartbeat))
+        .route("/api/pairings", post(pairings::create_pairing))
+        .route("/api/pairings/redeem", post(pairings::redeem_pairing))
         // A device with many files sends a long list.
         .route(
             "/api/devices/inventory",

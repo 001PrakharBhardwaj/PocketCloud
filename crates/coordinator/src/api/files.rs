@@ -526,6 +526,10 @@ pub async fn housekeeping(pool: &SqlitePool, now: i64) -> AppResult<()> {
         .bind(now)
         .execute(pool)
         .await?;
+    sqlx::query("DELETE FROM pairings WHERE expires_at <= ?")
+        .bind(now)
+        .execute(pool)
+        .await?;
     sqlx::query("DELETE FROM preview_tickets WHERE expires_at <= ?")
         .bind(now)
         .execute(pool)

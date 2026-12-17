@@ -80,15 +80,19 @@ Leave this window open too. Use a third window for the commands in step 5.
    unzip ~/storage/downloads/pocketcloud-android-arm64-termux.zip -d ~/pc && chmod +x ~/pc/pocketcloud
    ```
 
-4. Sign in with the same cloud address, join, and start storing:
+4. Join your cloud with an invitation from the laptop. On the laptop, run
+   `.\pocketcloud.exe invite` (it shows a QR code and a link that work once, for 10 minutes).
+   Scan the QR code with the phone's camera and copy the link it shows (or send the link to
+   yourself), then on the phone:
 
    ```bash
-   ~/pc/pocketcloud login --server 'pocketcloud://…paste your address…' --email you@example.com
+   ~/pc/pocketcloud pair 'pocketcloud://…paste the link…' --name vivo --quota 10GB
    ```
 
-   ```bash
-   ~/pc/pocketcloud register --name vivo --quota 10GB
-   ```
+   (Signing in works too: `~/pc/pocketcloud login --server '<cloud address>' --email
+   you@example.com`, then `~/pc/pocketcloud register --name vivo --quota 10GB`.)
+
+   Then start storing:
 
    ```bash
    termux-wake-lock
