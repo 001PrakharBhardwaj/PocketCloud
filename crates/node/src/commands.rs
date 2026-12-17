@@ -357,7 +357,7 @@ pub async fn register(home: &Home, name: String, platform: String, quota: String
     joined(home, &mut config, &name, quota_bytes)
 }
 
-fn parse_quota(quota: &str) -> anyhow::Result<u64> {
+pub fn parse_quota(quota: &str) -> anyhow::Result<u64> {
     parse_size(quota).with_context(|| format!("can't read size '{quota}' (try 50GB or 500MB)"))
 }
 

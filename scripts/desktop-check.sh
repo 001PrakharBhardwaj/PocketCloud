@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Runs the desktop app (the real program, in a virtual display) and goes
+# through first use: set up a cloud on the setup page with the keyboard, check
+# the cloud works, close the window (PocketCloud keeps running), start it a
+# second time (no second copy runs), and start it again later (straight to the
+# cloud). Screenshots go to .desktop-check/.
+#
+# Needs: xvfb openbox xdotool wmctrl imagemagick, and the libraries Tauri
+# builds against (libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+# librsvg2-dev libxdo-dev). Run from the repository root.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHECK="$ROOT/.desktop-check"
+BIN="$ROOT/target/debug"
+step() { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
+pass() { printf '\033[1;32m   PASS\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31m   FAIL\033[0m %s\n' "$*"; exit 1; }
+eventually() { for _ in $(seq "${2:-100}"); do if eval "$1"; then return 0; fi; sleep 0.2; done; return 1; }
+
+PIDS=()
+cleanup() { for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done; pkill -f "$BIN/pocketcloud-desktop" 2>/dev/null || true; }
+trap cleanup EXIT
+
+(cd "$ROOT" && cargo build --quiet -p pocketcloud-desktop -p pocketcloud)
+rm -rf "$CHECK" && mkdir -p "$CHECK/home"
+export HOME="$CHECK/home" XDG_DATA_HOME="$CHECK/home/.local/share" XDG_CONFIG_HOME="$CHECK/home/.config"
+DATA="$XDG_DATA_HOME/app.pocketcloud.desktop"
+# Everything stays on this machine: no relays; any free ports.
+mkdir -p "$DATA"
+cat >"$DATA/app.json" <<'JSON'
+{ "coordinator_relay": "none", "coordinator_bind": "127.0.0.1:0", "web_port": 8803 }
+JSON
+
+export DISPLAY=:97
+Xvfb "$DISPLAY" -screen 0 1280x900x24 >/dev/null 2>&1 & PIDS+=($!)
+sleep 1
+openbox >/dev/null 2>&1 & PIDS+=($!)
+sleep 1
+app() { "$BIN/pocketcloud-desktop" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
+window() { xdotool search --onlyvisible --name '^PocketCloud$' 2>/dev/null | head -1; }
+shot() { import -window root "$CHECK/$1.png"; }
+running() { pgrep -fc "^$BIN/pocketcloud-desktop" || true; }
+
+step "First start: the setup page"
+app
+eventually '[ -n "$(window)" ]' || fail "no window"
+sleep 2
+shot 1-setup
+pass "the setup page is shown"
+
+step "Start a cloud on this computer, with the keyboard"
+xdotool windowactivate --sync "$(window)"
+xdotool type --delay 15 "me@example.com"
+xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"
+xdotool key Tab; xdotool type --delay 15 "correct-horse-battery"
+xdotool key Tab; xdotool key ctrl+a; xdotool type --delay 15 "laptop"
+xdotool key Tab; xdotool key ctrl+a; xdotool type --delay 15 "2GB"
+xdotool key Tab Return
+eventually 'curl -sf http://127.0.0.1:8803/ >/dev/null' 150 && pass "the web interface runs" || fail "no web interface"
+LOG="$DATA/logs/pocketcloud.log"
+eventually 'grep -q "connected to coordinator" "$LOG"' && pass "this computer's storage node reached its coordinator" || fail "node not connected"
+sleep 2
+shot 2-signed-out-web-interface
+DEVICE="$DATA/device"
+out=$("$BIN/pocketcloud" --home "$DEVICE" devices)
+echo "$out" | sed 's/^/   /'
+echo "$out" | grep -q "laptop.*online" && pass "'laptop' is in the cloud, online, lending 2 GB" || fail "device list"
+
+step "Closing the window keeps PocketCloud running"
+wmctrl -c PocketCloud
+eventually '[ -z "$(window)" ]' && pass "the window closed" || fail "the window stayed"
+sleep 1
+curl -sf http://127.0.0.1:8803/ >/dev/null && pass "still running in the background" || fail "stopped"
+
+step "Starting it again shows the one that runs"
+before=$(running)
+app
+sleep 5
+[ "$(running)" = "$before" ] && pass "no second copy runs" || fail "a second copy is running"
+
+step "Stopped (as when the computer shuts down), then started again: straight to the cloud"
+pkill -f "^$BIN/pocketcloud-desktop"
+eventually '[ "$(running)" = 0 ]' || fail "didn't stop"
+app
+eventually 'curl -sf http://127.0.0.1:8803/ >/dev/null' 150 && pass "running again, no setup" || fail "not running again"
+eventually '[ -n "$(window)" ]' && sleep 2 && shot 3-started-again
+"$BIN/pocketcloud" --home "$DEVICE" devices | grep -q "laptop.*online" && pass "back online" || fail "not back online"
+
+printf '\n\033[1;32mThe desktop app works.\033[0m Screenshots are in %s\n' "$CHECK"

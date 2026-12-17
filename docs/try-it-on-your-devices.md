@@ -1,9 +1,9 @@
 # Try PocketCloud on your own devices
 
-This guide sets up PocketCloud on a **Windows laptop** (the coordinator and a storage
-device) and an **Android phone** (a second storage device), then checks that files move
-between them at home and across networks. It uses the command-line version; the real apps
-come in Phase 3. Everything here is free.
+This guide sets up PocketCloud on a **Windows laptop** (your cloud, and a storage device)
+and an **Android phone** (a second storage device), then checks that files move between them
+at home and across networks. The laptop uses the PocketCloud app; the phone uses the
+command-line version until the Android app is ready. Everything here is free.
 
 You need:
 
@@ -16,49 +16,55 @@ You need:
 1. Open the repository's **Actions** tab, choose the **Build** workflow, and open the newest
    run with a green tick.
 2. Under **Artifacts**, download:
-   - `pocketcloud-windows-x86_64` on the laptop;
+   - `pocketcloud-windows-installer` on the laptop (the app);
+   - `pocketcloud-windows-x86_64` on the laptop too (the command line, for the checks in step 5);
    - `pocketcloud-android-arm64-termux` on the phone.
-3. On the laptop, unzip it into a folder of its own, for example `C:\PocketCloud`.
+3. On the laptop, unzip the command line into a folder of its own, for example `C:\PocketCloud`.
 
-## 2. Laptop: start the coordinator
+## 2. Laptop: install PocketCloud and start your cloud
 
-Open **PowerShell** and run:
+1. Unzip `pocketcloud-windows-installer` and run `PocketCloud_0.1.0_x64-setup.exe`. It installs
+   for your Windows user only (no administrator needed). Windows may say *Windows protected
+   your PC*, because the app isn't signed (signing costs money every year): choose
+   **More info**, then **Run anyway**.
+2. PocketCloud opens. Choose **Start my cloud on this computer**: your email, a password (at
+   least 8 characters), a name for the laptop (`laptop`) and how much storage it lends.
+3. If Windows asks whether PocketCloud may use networks, allow private networks (that's
+   your home Wi-Fi).
+4. The window now shows your cloud: sign in with the same email and password. It's empty
+   for now.
+
+From now on PocketCloud starts with Windows and runs in the background: its cloud icon is in
+the notification area, by the clock (click it to open the window; closing the window keeps
+PocketCloud running). The icon's menu has **Quit PocketCloud**, and **Start with Windows** to
+turn that off.
+
+Everything is in `%LOCALAPPDATA%\app.pocketcloud.desktop`: `device` holds the files the
+laptop stores, and `coordinator` your cloud's index and its key. The phone keeps backups of
+the index (step 4), but don't delete that folder.
+
+**For the iPhone:** in the icon's menu, turn on **Let phones on this Wi-Fi open PocketCloud**.
+The menu then shows an address like `http://192.168.1.20:8800`: open it in Safari on the
+iPhone and sign in. (*Share → Add to Home Screen* gives it an icon.) It's plain HTTP, so only
+do this on your own Wi-Fi.
+
+## 3. Laptop: the command line, for checking
+
+Open **PowerShell** and point the command line at the app's device folder:
 
 ```powershell
 cd C:\PocketCloud
 ```
 
 ```powershell
-.\pocketcloud-coordinator.exe --db C:\PocketCloud\pocketcloud.db
-```
-
-- If Windows asks whether to allow it on networks, allow it (private networks are enough at home).
-- It prints your **cloud address**, a long line starting with `pocketcloud://`. Copy it.
-- Leave this window open: the cloud works while the coordinator runs.
-
-Keep `pocketcloud.db` and `pocketcloud.key` safe; together they are your cloud's index and identity.
-
-## 3. Laptop: join as a storage device
-
-Open a **second** PowerShell window:
-
-```powershell
-cd C:\PocketCloud
+$env:PC_HOME = "$env:LOCALAPPDATA\app.pocketcloud.desktop\device"
 ```
 
 ```powershell
-.\pocketcloud.exe signup --server "pocketcloud://…paste your address…" --email you@example.com
+.\pocketcloud.exe devices
 ```
 
-```powershell
-.\pocketcloud.exe register --name laptop --quota 20GB
-```
-
-```powershell
-.\pocketcloud.exe serve
-```
-
-Leave this window open too. Use a third window for the commands in step 5.
+It lists `laptop (this device)`, online. Use this window for the commands in step 5.
 
 ## 4. Phone: join as a storage device
 
@@ -80,10 +86,10 @@ Leave this window open too. Use a third window for the commands in step 5.
    unzip ~/storage/downloads/pocketcloud-android-arm64-termux.zip -d ~/pc && chmod +x ~/pc/pocketcloud
    ```
 
-4. Join your cloud with an invitation from the laptop. On the laptop, run
-   `.\pocketcloud.exe invite` (it shows a QR code and a link that work once, for 10 minutes).
-   Scan the QR code with the phone's camera and copy the link it shows (or send the link to
-   yourself), then on the phone:
+4. Join your cloud with an invitation from the laptop. In the PocketCloud window, open
+   **Devices → Add a device** (or run `.\pocketcloud.exe invite` in PowerShell): it shows a
+   QR code and a link that work once, for 10 minutes. Scan the QR code with the phone's
+   camera and copy the link it shows (or send the link to yourself), then on the phone:
 
    ```bash
    ~/pc/pocketcloud pair 'pocketcloud://…paste the link…' --name vivo --quota 10GB
@@ -111,7 +117,7 @@ Leave this window open too. Use a third window for the commands in step 5.
 
 ## 5. Try it
 
-In the laptop's third window, check that both devices are online:
+In the laptop's PowerShell window (step 3), check that both devices are online:
 
 ```powershell
 .\pocketcloud.exe devices
@@ -164,8 +170,11 @@ laptop, checks it, and only then deletes the phone's copy.
   second Termux session, then `http://127.0.0.1:8800` in the phone's browser), once you've
   signed in there while the laptop was on. The iPhone uses the laptop's gateway, so it
   needs the laptop.
-- If the laptop sleeps, the coordinator pauses with it. For testing, set the laptop to
-  stay awake while plugged in.
+- If the laptop sleeps, your cloud pauses with it. For testing, set the laptop to stay
+  awake while plugged in.
+- PocketCloud writes what it does to
+  `%LOCALAPPDATA%\app.pocketcloud.desktop\logs\pocketcloud.log`: useful if something goes
+  wrong.
 - While `serve` runs, the phone keeps backups of the laptop's coordinator (the newest
   three, a few minutes after each change). `./pocketcloud backups` lists them; the README
   explains how to restore one if the laptop is ever lost.

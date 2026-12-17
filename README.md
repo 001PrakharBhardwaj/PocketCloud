@@ -68,10 +68,13 @@ crates/
     migrations/  numbered database migrations (applied automatically on start)
   node/          `pocketcloud`, the app every device runs (client, storage node, web gateway)
     src/web/     the web interface (plain HTML, CSS and JavaScript, built into the app)
+  app/           PocketCloud as an app: set up or join a cloud, run everything together
+  desktop/       the Windows app (Tauri 2): window, notification-area icon, installer
   tests/         end-to-end tests: a real coordinator and several devices in one process
 scripts/
   demo.sh        end-to-end demo with three simulated devices
   web-check.sh   drives the web interface in a real browser (Chromium via Playwright)
+  desktop-check.sh  runs the desktop app in a virtual display and goes through first use
 ```
 
 ## Try it in one minute
@@ -108,7 +111,16 @@ devices talk to the coordinator, and send files to each other, directly where po
 When two machines can't reach each other directly, for example a phone on mobile data
 and a laptop at home, iroh's free public relays carry the still-encrypted traffic. No
 port forwarding, VPN or account with anyone is needed. On Android, run the device app
-inside [Termux](https://termux.dev). The iPhone will use PocketCloud in Safari (Phase 3).
+inside [Termux](https://termux.dev). The iPhone uses PocketCloud in Safari.
+
+**On Windows, use the app.** The **Build** workflow in this repository's Actions makes an
+installer (`pocketcloud-windows-installer`). It installs for your user, with no administrator
+rights, and on first start offers to **start your cloud on this computer** (it then runs the
+coordinator too) or **join** one with an invitation from another device. Afterwards it starts
+with Windows and runs in the background: its icon by the clock opens the window (the web
+interface), lets phones on your Wi-Fi open PocketCloud in their browser, and quits. Closing
+the window keeps it running. It isn't code-signed (that costs money every year), so Windows
+asks you to confirm the first start.
 
 To try it on a Windows laptop and an Android phone without building anything, follow
 [Try PocketCloud on your own devices](docs/try-it-on-your-devices.md): it uses ready-made
@@ -298,7 +310,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off, and QR-code invitations done |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off, QR-code invitations and the Windows app done |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

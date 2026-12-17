@@ -1,0 +1,18 @@
+[package]
+name = "pocketcloud-app"
+description = "PocketCloud as an app: sets up a cloud or joins one, and runs the coordinator, storage node and gateway together"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pocketcloud = { path = "../node" }
+pocketcloud-coordinator = { path = "../coordinator" }
+pocketcloud-net = { workspace = true }
+pocketcloud-proto = { workspace = true }
+anyhow = { workspace = true }
+fs2 = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

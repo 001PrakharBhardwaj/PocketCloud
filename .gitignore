@@ -4,3 +4,5 @@
 /.demo
 /.web-check
 node_modules/
+/.desktop-check
+/crates/desktop/gen

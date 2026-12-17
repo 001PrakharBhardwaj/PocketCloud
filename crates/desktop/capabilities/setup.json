@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "setup",
+  "description": "The setup page (bundled with the app) may start or join a cloud. The web interface, served by the gateway over http://127.0.0.1, gets no access to the app at all.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

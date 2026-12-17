@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PocketCloud</title>
+  <link rel="stylesheet" href="setup.css">
+  <script src="setup.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>PocketCloud</h1>
+    <p class="muted">Your own cloud, on the devices you already have.</p>
+    <p id="problem" class="problem" hidden></p>
+
+    <div class="choices">
+      <section class="card">
+        <h2>Start my cloud on this computer</h2>
+        <p class="muted">This computer runs your cloud: it keeps the list of your files and devices.
+          Your other devices join it later with an invitation. Your files are only listed and
+          changed while it's on; while it's off, your devices can still open what they reach.</p>
+        <form id="create">
+          <label>Email <input name="email" type="email" autocomplete="username" required autofocus></label>
+          <label>Password <input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+          <label>Password again <input name="password2" type="password" autocomplete="new-password" minlength="8" required></label>
+          <label>A name for this computer <input name="name" type="text" value="laptop" required></label>
+          <label>Storage it lends to your cloud <input name="quota" type="text" value="50GB" required></label>
+          <button type="submit" class="primary">Start my cloud</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Join my cloud</h2>
+        <p class="muted">Your cloud already runs on another device. There, open PocketCloud and choose
+          Devices → Add a device, or run <code>pocketcloud invite</code>, and paste the link here.</p>
+        <form id="join">
+          <label>Invitation link <input name="link" type="text" placeholder="pocketcloud://…pair=…" required></label>
+          <label>A name for this computer <input name="name" type="text" value="laptop" required></label>
+          <label>Storage it lends to your cloud <input name="quota" type="text" value="50GB" required></label>
+          <button type="submit" class="primary">Join</button>
+        </form>
+      </section>
+    </div>
+    <p id="working" class="working" hidden>Setting up… this can take up to half a minute.</p>
+  </main>
+</body>
+</html>

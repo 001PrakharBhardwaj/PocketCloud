@@ -17,7 +17,7 @@ pub use remote::{api_endpoint, cloud_address, load_or_create_key};
 
 use anyhow::Context;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{ConnectOptions, Connection, SqlitePool};
+use sqlx::SqlitePool;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -118,18 +118,20 @@ pub async fn open_db(path: &str) -> anyhow::Result<SqlitePool> {
     // as SQLite requires for rebuilding a table that others reference. Integrity
     // is then verified for the whole database before anything else touches it.
     {
-        let mut conn = options
-            .clone()
-            .foreign_keys(false)
-            .connect()
+        // A pool of one connection: the same as a single connection, and a
+        // pool keeps the futures of callers provably `Send` (a plain
+        // connection trips a compiler limitation in sqlx's migrator).
+        let conn = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone().foreign_keys(false))
             .await
             .with_context(|| format!("opening database {path}"))?;
         MIGRATOR
-            .run(&mut conn)
+            .run(&conn)
             .await
             .context("upgrading the database schema")?;
         let broken: Vec<(String,)> = sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
-            .fetch_all(&mut conn)
+            .fetch_all(&conn)
             .await?;
         if !broken.is_empty() {
             anyhow::bail!(
@@ -137,7 +139,7 @@ pub async fn open_db(path: &str) -> anyhow::Result<SqlitePool> {
                 broken.len()
             );
         }
-        conn.close().await?;
+        conn.close().await;
     }
 
     SqlitePoolOptions::new()
