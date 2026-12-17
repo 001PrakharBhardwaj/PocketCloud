@@ -2,8 +2,8 @@
 
 This guide sets up PocketCloud on a **Windows laptop** (your cloud, and a storage device)
 and an **Android phone** (a second storage device), then checks that files move between them
-at home and across networks. The laptop uses the PocketCloud app; the phone uses the
-command-line version until the Android app is ready. Everything here is free.
+at home and across networks. The laptop and the phone both use the PocketCloud app.
+Everything here is free.
 
 You need:
 
@@ -18,7 +18,8 @@ You need:
 2. Under **Artifacts**, download:
    - `pocketcloud-windows-installer` on the laptop (the app);
    - `pocketcloud-windows-x86_64` on the laptop too (the command line, for the checks in step 5);
-   - `pocketcloud-android-arm64-termux` on the phone.
+   - `pocketcloud-android-app` on the phone (open the run in the phone's browser, signed in
+     to GitHub; the download is a zip with `PocketCloud.apk` in it).
 3. On the laptop, unzip the command line into a folder of its own, for example `C:\PocketCloud`.
 
 ## 2. Laptop: install PocketCloud and start your cloud
@@ -39,7 +40,7 @@ the notification area, by the clock (click it to open the window; closing the wi
 PocketCloud running). The icon's menu has **Quit PocketCloud**, and **Start with Windows** to
 turn that off.
 
-Everything is in `%LOCALAPPDATA%\app.pocketcloud.desktop`: `device` holds the files the
+Everything is in `%LOCALAPPDATA%\app.pocketcloud`: `device` holds the files the
 laptop stores, and `coordinator` your cloud's index and its key. The phone keeps backups of
 the index (step 4), but don't delete that folder.
 
@@ -57,7 +58,7 @@ cd C:\PocketCloud
 ```
 
 ```powershell
-$env:PC_HOME = "$env:LOCALAPPDATA\app.pocketcloud.desktop\device"
+$env:PC_HOME = "$env:LOCALAPPDATA\app.pocketcloud\device"
 ```
 
 ```powershell
@@ -66,54 +67,36 @@ $env:PC_HOME = "$env:LOCALAPPDATA\app.pocketcloud.desktop\device"
 
 It lists `laptop (this device)`, online. Use this window for the commands in step 5.
 
-## 4. Phone: join as a storage device
+## 4. Phone: install PocketCloud and join
 
-1. Install **Termux** from [F-Droid](https://f-droid.org/packages/com.termux/). The Play Store
-   version is outdated and won't work properly.
-2. Open Termux and give it access to your Downloads folder (tap *Allow* when asked):
+1. Open the downloaded zip in the phone's **Files** app and tap `PocketCloud.apk`. Android
+   asks whether this app (your browser or Files) may install apps: allow it, then
+   **Install**. (It comes from your own repository, not an app store, so Android checks
+   with you; Play Protect may ask too: choose to install anyway.)
+2. Open **PocketCloud**. Allow notifications (the notification that says PocketCloud is
+   running is what keeps it running), and allow it to **always run in the background**
+   when asked.
+3. On the laptop, in the PocketCloud window, open **Devices → Add a device**: it shows a QR
+   code that works once, for 10 minutes.
+4. On the phone, under **Join my cloud**, tap **Scan the QR code**, allow the camera, and
+   point it at the laptop's screen. Check the name (`phone`, or `vivo`) and how much
+   storage the phone lends, then tap **Join**. The phone now shows your cloud.
+5. **vivo battery settings.** vivo phones stop background apps aggressively, even when they
+   are allowed to run in the background. In *Settings → Battery → Background power
+   consumption management* (the wording varies by phone and Android version), set
+   **PocketCloud** to *Allow high background power consumption*, and allow it to
+   *auto-start* if your phone has that option.
 
-   ```bash
-   termux-setup-storage
-   ```
+From now on the phone stays in your cloud while its screen is off, and PocketCloud starts
+again when the phone does. The notification says it's running; tap it to open your cloud.
 
-3. Unpack the program into Termux's own folder. Programs can't run from the Downloads folder.
+**Uninstalling PocketCloud deletes the files the phone stores**: they are kept inside the
+app. Before uninstalling, move them to another device (in the laptop's window, open the
+file, then **Store on another device**, or use `.\pocketcloud.exe device remove vivo
+--move-files-to laptop`).
 
-   ```bash
-   pkg install unzip
-   ```
-
-   ```bash
-   unzip ~/storage/downloads/pocketcloud-android-arm64-termux.zip -d ~/pc && chmod +x ~/pc/pocketcloud
-   ```
-
-4. Join your cloud with an invitation from the laptop. In the PocketCloud window, open
-   **Devices → Add a device** (or run `.\pocketcloud.exe invite` in PowerShell): it shows a
-   QR code and a link that work once, for 10 minutes. Scan the QR code with the phone's
-   camera and copy the link it shows (or send the link to yourself), then on the phone:
-
-   ```bash
-   ~/pc/pocketcloud pair 'pocketcloud://…paste the link…' --name vivo --quota 10GB
-   ```
-
-   (Signing in works too: `~/pc/pocketcloud login --server '<cloud address>' --email
-   you@example.com`, then `~/pc/pocketcloud register --name vivo --quota 10GB`.)
-
-   Then start storing:
-
-   ```bash
-   termux-wake-lock
-   ```
-
-   ```bash
-   ~/pc/pocketcloud serve
-   ```
-
-   `termux-wake-lock` keeps Android from pausing Termux while the screen is off.
-
-5. **vivo battery settings.** vivo phones stop background apps aggressively. In
-   *Settings → Battery → Background power consumption management* (the wording varies by
-   phone and Android version), set **Termux** to *Allow high background power consumption*.
-   Also allow Termux to *auto-start* if your phone has that option.
+(The command-line version for [Termux](https://termux.dev) still works too:
+`pocketcloud-android-arm64-termux` in the Build run, and the README explains it.)
 
 ## 5. Try it
 
@@ -162,23 +145,18 @@ laptop, checks it, and only then deletes the phone's copy.
 ## What to expect, honestly
 
 - Changes need the laptop's coordinator running. While the laptop is off or asleep, the
-  phone still lists your library (`./pocketcloud ls` shows the copy it keeps while `serve`
-  runs, and says how recent it is) and opens the files it stores itself
-  (`./pocketcloud get`). Files on the laptop come back when the laptop does. The first
-  command after the laptop goes away can wait about 15 seconds before it uses the copy.
-  The same goes for the web interface served on the phone itself (`./pocketcloud web` in a
-  second Termux session, then `http://127.0.0.1:8800` in the phone's browser), once you've
-  signed in there while the laptop was on. The iPhone uses the laptop's gateway, so it
+  phone still shows your library (the copy it keeps, saying how recent it is) and opens the
+  files it stores itself. Files on the laptop come back when the laptop does. The first
+  look after the laptop goes away can wait about 15 seconds before it uses the copy.
+  The PocketCloud app on the phone does the same, once you've signed in to it while the
+  laptop was on. The iPhone uses the laptop's gateway, so it
   needs the laptop.
 - If the laptop sleeps, your cloud pauses with it. For testing, set the laptop to stay
   awake while plugged in.
 - PocketCloud writes what it does to
-  `%LOCALAPPDATA%\app.pocketcloud.desktop\logs\pocketcloud.log`: useful if something goes
+  `%LOCALAPPDATA%\app.pocketcloud\logs\pocketcloud.log`: useful if something goes
   wrong.
-- While `serve` runs, the phone keeps backups of the laptop's coordinator (the newest
-  three, a few minutes after each change). `./pocketcloud backups` lists them; the README
-  explains how to restore one if the laptop is ever lost.
-- Termux shows a notification while PocketCloud runs; that's what keeps it alive.
-- If something fails, the message says what happened. `pocketcloud status` and the
-  windows running `serve` show more. To see the networking details, run a command with
-  `$env:RUST_LOG="info"` (PowerShell) or `RUST_LOG=info` (Termux) set first.
+- The phone keeps backups of the laptop's coordinator (the newest three, a few minutes after
+  each change); the README explains how to restore one if the laptop is ever lost.
+- If something fails, the message says what happened. `pocketcloud status` shows more. To
+  see the networking details, run a command with `$env:RUST_LOG="info"` set first.

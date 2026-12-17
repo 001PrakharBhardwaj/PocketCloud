@@ -1,0 +1,11 @@
+{
+  "name": "pocketcloud-tauri",
+  "private": true,
+  "description": "Tauri's command-line tool, at the version matching the app's Tauri, for building the Windows installer and the Android app.",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

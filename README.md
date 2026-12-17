@@ -69,12 +69,14 @@ crates/
   node/          `pocketcloud`, the app every device runs (client, storage node, web gateway)
     src/web/     the web interface (plain HTML, CSS and JavaScript, built into the app)
   app/           PocketCloud as an app: set up or join a cloud, run everything together
-  desktop/       the Windows app (Tauri 2): window, notification-area icon, installer
+  tauri/         the Windows and Android app (Tauri 2): window, tray icon or background
+                 service, QR scanning, installer and APK (gen/android: the Android project)
   tests/         end-to-end tests: a real coordinator and several devices in one process
 scripts/
   demo.sh        end-to-end demo with three simulated devices
   web-check.sh   drives the web interface in a real browser (Chromium via Playwright)
   desktop-check.sh  runs the desktop app in a virtual display and goes through first use
+  android-check.sh  runs the Android app in an emulator: joins, background, start with the phone
 ```
 
 ## Try it in one minute
@@ -110,8 +112,7 @@ Everything travels encrypted over [iroh](https://iroh.computer) (QUIC with NAT t
 devices talk to the coordinator, and send files to each other, directly where possible.
 When two machines can't reach each other directly, for example a phone on mobile data
 and a laptop at home, iroh's free public relays carry the still-encrypted traffic. No
-port forwarding, VPN or account with anyone is needed. On Android, run the device app
-inside [Termux](https://termux.dev). The iPhone uses PocketCloud in Safari.
+port forwarding, VPN or account with anyone is needed. The iPhone uses PocketCloud in Safari.
 
 **On Windows, use the app.** The **Build** workflow in this repository's Actions makes an
 installer (`pocketcloud-windows-installer`). It installs for your user, with no administrator
@@ -121,6 +122,16 @@ with Windows and runs in the background: its icon by the clock opens the window 
 interface), lets phones on your Wi-Fi open PocketCloud in their browser, and quits. Closing
 the window keeps it running. It isn't code-signed (that costs money every year), so Windows
 asks you to confirm the first start.
+
+**On Android, use the app too.** The Build workflow makes `PocketCloud.apk`
+(`pocketcloud-android-app`), installed from the file (no app store). It joins your cloud by
+scanning the QR code another device shows (**Devices → Add a device**), and keeps running in
+the background with a notification, as Android requires: the phone stays in your cloud while
+its screen is off, and PocketCloud starts again when the phone does. It asks to be left out of
+battery optimisation; on phones with their own battery savers (vivo, Xiaomi, ...) allow it
+there too. The files a phone stores are kept inside the app: **uninstalling it deletes
+them**, so move them to another device first. (The command-line `pocketcloud` also runs in
+[Termux](https://termux.dev), as `pocketcloud-android-arm64-termux`.)
 
 To try it on a Windows laptop and an Android phone without building anything, follow
 [Try PocketCloud on your own devices](docs/try-it-on-your-devices.md): it uses ready-made
@@ -310,7 +321,7 @@ uploaded again. To move the coordinator on purpose, write a backup with
 | 0 | Storage model, coordinator, CLI node, end-to-end demo | ✅ done |
 | 1 | Folders; device management (rename, quota, remove, lost); moving files between devices; self-checking storage; account security (sessions, logout, password change, rate limits); migrations, tests, CI on Linux, Windows and macOS | ✅ done |
 | 2 | Encrypted P2P transport with NAT traversal (QUIC, iroh) so devices connect across any networks without Tailscale; resumable chunked transfers | ✅ done in code: encrypted connections everywhere (devices and coordinator), identities, resumable transfers; a test across real networks is next |
-| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off, QR-code invitations and the Windows app done |
+| 3 | Apps: a Windows desktop app (storage node, coordinator and iPhone gateway in the background); an Android app (storage node as a foreground service); the iPhone uses a web client in Safari. Thumbnails, QR-code pairing, backups of the coordinator's index, browsing and reading files while the coordinator is off | in progress: web gateway, web interface, photo previews and coordinator backups done; browsing and reading files while the coordinator is off, QR-code invitations, the Windows app and the Android app done |
 | 4 | Encryption at rest, queued uploads to offline devices, changes made while the coordinator is off applied when it returns | |
 | later | Optional replication, sharing links | |
 

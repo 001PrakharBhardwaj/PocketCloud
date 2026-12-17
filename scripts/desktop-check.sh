@@ -26,10 +26,10 @@ fail() {
 eventually() { for _ in $(seq "${2:-100}"); do if eval "$1"; then return 0; fi; sleep 0.2; done; return 1; }
 
 PIDS=()
-cleanup() { for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done; pkill -f "$BIN/pocketcloud-desktop" 2>/dev/null || true; }
+cleanup() { for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done; pkill -f "$BIN/pocketcloud-app" 2>/dev/null || true; }
 trap cleanup EXIT
 
-(cd "$ROOT" && cargo build --quiet -p pocketcloud-desktop -p pocketcloud)
+(cd "$ROOT" && cargo build --quiet -p pocketcloud-tauri -p pocketcloud)
 rm -rf "$CHECK" && mkdir -p "$CHECK/home"
 export HOME="$CHECK/home" XDG_DATA_HOME="$CHECK/home/.local/share" XDG_CONFIG_HOME="$CHECK/home/.config"
 export POCKETCLOUD_DATA="$CHECK/data"
@@ -48,12 +48,12 @@ sleep 1
 openbox >/dev/null 2>&1 & PIDS+=($!)
 # Windows are focused and closed through the window manager: wait until it answers.
 eventually 'wmctrl -m >/dev/null 2>&1' || fail "the window manager didn't start"
-app() { "$BIN/pocketcloud-desktop" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
+app() { "$BIN/pocketcloud-app" >>"$CHECK/app.log" 2>&1 & PIDS+=($!); }
 window() { xdotool search --onlyvisible --name '^PocketCloud$' 2>/dev/null | head -1; }
 shot() { import -window root "$CHECK/$1.png"; }
 # How much the screen varies (0 for a blank one): a drawn page has text and boxes.
 drawn() { import -window root "$CHECK/now.png" && [ "$(convert "$CHECK/now.png" -format '%[fx:standard_deviation>0.02]' info:)" = 1 ]; }
-running() { pgrep -fc "^$BIN/pocketcloud-desktop" || true; }
+running() { pgrep -fc "^$BIN/pocketcloud-app" || true; }
 
 step "First start: the setup page"
 app
@@ -100,7 +100,7 @@ eventually '[ "$(running)" = "$before" ]' 300 && pass "the second copy left" || 
   && pass "it started nothing: one storage node runs" || fail "a second storage node started"
 
 step "Stopped (as when the computer shuts down), then started again: straight to the cloud"
-pkill -f "^$BIN/pocketcloud-desktop"
+pkill -f "^$BIN/pocketcloud-app"
 eventually '[ "$(running)" = 0 ]' || fail "didn't stop"
 app
 eventually 'curl -sf http://127.0.0.1:8803/ >/dev/null' 150 && pass "running again, no setup" || fail "not running again"

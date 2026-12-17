@@ -5,4 +5,5 @@
 /.web-check
 node_modules/
 /.desktop-check
-/crates/desktop/gen
+/crates/tauri/gen/schemas
+/.android-check

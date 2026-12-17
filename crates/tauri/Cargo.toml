@@ -1,0 +1,39 @@
+[package]
+name = "pocketcloud-tauri"
+description = "The PocketCloud app for Windows and Android: the coordinator, storage node and web interface, in the background"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Android loads the app as a library; desktops run `main.rs`.
+[lib]
+name = "pocketcloud_tauri"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "pocketcloud-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+pocketcloud-app = { path = "../app" }
+pocketcloud-net = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tauri = { version = "2.13", features = [] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2.13", features = ["tray-icon"] }
+tauri-plugin-autostart = "2.7"
+tauri-plugin-single-instance = "2.5"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+# For the entry point Android's background service calls.
+jni = "0.21"

@@ -16,3 +16,6 @@ button:disabled { opacity: .5; cursor: default; }
 code { font-family: ui-monospace, monospace; font-size: 13px; }
 .problem { padding: 10px 14px; border-radius: 10px; background: #fee2e2; color: #7f1d1d; }
 .working { margin-top: 16px; color: var(--muted); }
+#scan { width: 100%; margin: 4px 0 8px; }
+/* On a phone, joining comes first. */
+.phone #join-card { order: -1; }
