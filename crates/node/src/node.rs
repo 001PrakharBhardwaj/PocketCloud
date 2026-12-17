@@ -75,6 +75,8 @@ struct NodeState {
     /// What this device knows of its account without asking the coordinator:
     /// the revisions of its copies, its devices, and the files stored here.
     known: std::sync::RwLock<Known>,
+    /// Set while deletes the coordinator asked for are being done.
+    deleting: AtomicBool,
     /// Set while a copy is being fetched.
     fetching_library: AtomicBool,
     fetching_peers: AtomicBool,
@@ -228,6 +230,7 @@ pub async fn run(home: Home, mut config: Config, options: NodeOptions) -> anyhow
         fetching_backup: AtomicBool::new(false),
         beating: tokio::sync::Mutex::new(()),
         known: std::sync::RwLock::new(known),
+        deleting: AtomicBool::new(false),
         fetching_library: AtomicBool::new(false),
         fetching_peers: AtomicBool::new(false),
     });
@@ -445,30 +448,17 @@ async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
             },
         )
         .await?;
-    let mut done = Vec::new();
+    let mut deletes = Vec::new();
     for op in resp.ops {
         match op.kind {
-            OpKind::Delete => {
-                // An unparseable id cannot exist on disk, so there is nothing to delete.
-                let deleted = match checked_id(&op.file_id) {
-                    Ok(id) => {
-                        let _guard = state.storage.lock().await;
-                        delete_local(state, &id).await
-                    }
-                    Err(_) => true,
-                };
-                // Only report success; a failed delete is retried on the next heartbeat.
-                if deleted {
-                    done.push(op.id);
-                }
-            }
+            OpKind::Delete => deletes.push(op),
             OpKind::Fetch => start_fetch(state, op),
             // Work from a newer version: leave it queued.
             OpKind::Unknown => {}
         }
     }
-    if !done.is_empty() {
-        ack(state, done).await?;
+    if !deletes.is_empty() {
+        start_deletes(state, deletes);
     }
     if let Some(backup) = resp.backup {
         keep_backup(state, backup);
@@ -477,6 +467,41 @@ async fn heartbeat_once(state: &Arc<NodeState>) -> anyhow::Result<()> {
         refresh_copies(state, &revisions);
     }
     Ok(())
+}
+
+/// Delete the files the coordinator asked to, in the background: deleting
+/// waits for the storage lock, which a move or a storage check can hold for a
+/// while, and heartbeats must keep going meanwhile (or this device would look
+/// offline). One round at a time; work not done yet comes again with the next
+/// heartbeat, as everything not acknowledged does.
+fn start_deletes(state: &Arc<NodeState>, ops: Vec<PendingOp>) {
+    if state.deleting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut done = Vec::new();
+        for op in ops {
+            // An unparseable id cannot exist on disk, so there is nothing to delete.
+            let deleted = match checked_id(&op.file_id) {
+                Ok(id) => {
+                    let _guard = state.storage.lock().await;
+                    delete_local(&state, &id).await
+                }
+                Err(_) => true,
+            };
+            // Only report success; a failed delete is tried again later.
+            if deleted {
+                done.push(op.id);
+            }
+        }
+        if !done.is_empty() {
+            if let Err(e) = ack(&state, done).await {
+                tracing::debug!("couldn't confirm deletes yet, will again: {e:#}");
+            }
+        }
+        state.deleting.store(false, Ordering::SeqCst);
+    });
 }
 
 // ---------- copies of the library and the account's devices ----------
