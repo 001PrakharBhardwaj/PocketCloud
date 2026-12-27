@@ -80,6 +80,7 @@ crates/
   tauri/         the Windows and Android app (Tauri 2): window, tray icon or background
                  service, QR scanning, installer and APK (gen/android: the Android project)
   tests/         end-to-end tests: a real coordinator and several devices in one process
+site/            the landing page (plain HTML, CSS and JavaScript; open it through any web server)
 scripts/
   demo.sh        end-to-end demo with three simulated devices
   web-check.sh   drives the web interface in a real browser (Chromium via Playwright)

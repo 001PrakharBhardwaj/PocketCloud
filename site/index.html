@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PocketCloud</title>
+<meta name="claude:search" content="Landing page for PocketCloud, software that joins your own laptop and phones into one private cloud. A giant wordmark sits behind a 3D cloud you can spin; scrolling opens it, devices come out, and you choose which one keeps a photo while the sky turns from day to night. Product website, 3D scroll story.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Your own cloud, made of the devices you already own. Free, private, and you choose where every file lives.">
+<meta name="theme-color" content="#3f82ff">
+<meta property="og:title" content="PocketCloud">
+<meta property="og:description" content="Your own cloud, made of the devices you already own.">
+<link rel="icon" href="icon.png">
+<link rel="preload" href="fonts/bagel-fat-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#devices">Skip the animation</a>
+
+<div class="story" id="top">
+  <div class="track"><div class="stage">
+    <div class="night" aria-hidden="true"></div>
+    <div class="mark" aria-hidden="true"><b>pocket</b><b>cloud</b></div>
+    <img class="poster" src="poster.webp" alt="">
+    <canvas id="scene" aria-hidden="true"></canvas>
+  </div></div>
+
+  <header>
+    <nav aria-label="Main">
+      <span><a href="#how">How it works</a><a href="#devices">Devices</a></span>
+      <span><a href="#start">Get started</a><a href="https://github.com/001PrakharBhardwaj/PocketCloud">GitHub</a></span>
+    </nav>
+  </header>
+
+  <main>
+    <section class="chapter hero"><div>
+      <h1><span class="sr">PocketCloud. </span>Your own cloud, made of the devices you already own.</h1>
+      <p class="hint">Spin the cloud, then scroll to open it</p>
+    </div></section>
+
+    <section class="chapter" id="how"><div>
+      <h2>Open it up. It’s your own stuff.</h2>
+      <p>Your laptop, your phone, the old phone in a drawer. Each one lends some of its storage, and together they show up as one library.</p>
+    </div></section>
+
+    <section class="chapter pick"><div>
+      <h2>You choose where each file lives.</h2>
+      <fieldset>
+        <legend>Keep beach.jpg on</legend>
+        <label><input type="radio" name="home" value="0"><span>Laptop<small>182 GB free</small></span></label>
+        <label><input type="radio" name="home" value="1"><span>Phone<small>41 GB free</small></span></label>
+        <label><input type="radio" name="home" value="2" checked><span>Old phone<small>12 GB free</small></span></label>
+      </fieldset>
+      <p>Every device can open it, but only one stores it. When you move it, PocketCloud copies it, checks every byte, and only then deletes the old copy.</p>
+    </div></section>
+
+    <section class="chapter dark"><div>
+      <h2>The laptop goes to sleep.</h2>
+      <p id="asleep" aria-live="polite">beach.jpg is on your old phone, so your phone can still open it, straight from there.</p>
+      <p>Your phones keep their own copy of the library. Uploads, moves and deletes wait until the laptop is back.</p>
+    </div></section>
+
+    <section class="chapter"><div>
+      <h2>Nobody else holds your files.</h2>
+      <p>Your laptop and phones send them to each other, encrypted. If two can’t connect directly, a free public relay passes the data along without being able to read it.</p>
+      <a class="button" href="#start">Start your cloud</a>
+    </div></section>
+  </main>
+</div>
+
+<section class="devices" id="devices">
+  <h2>What each device does</h2>
+  <article><h3>Windows</h3><p>Runs your cloud. It keeps the index, stores files, and works quietly in the background from the moment Windows starts.</p></article>
+  <article><h3>Android</h3><p>Stores files, and opens the ones on your other devices. It joins by scanning a QR code, and stays available with the screen off.</p></article>
+  <article><h3>iPhone</h3><p>Opens your cloud in Safari: browse, play, download and upload. It doesn’t store files. Add Tailscale, also free, for a secure connection at home and away.</p></article>
+</section>
+
+<section class="honest">
+  <h2>Before you trust it with your photos</h2>
+  <dl>
+    <div><dt>One copy means one copy</dt><dd>If the device holding a file breaks, that file is gone. Keep a separate backup of anything you can’t lose.</dd></div>
+    <div><dt>It leans on the laptop</dt><dd>Uploads, moves and deletes need the laptop to be awake. The iPhone can’t open anything without it.</dd></div>
+    <div><dt>Encrypted on the move, not on the disk</dt><dd>Transfers are encrypted between your devices. Encrypting the stored files is still to come.</dd></div>
+    <div><dt>It’s early</dt><dd>PocketCloud is version 0.1 and is being tried on real devices now. The source is open for you to read.</dd></div>
+  </dl>
+</section>
+
+<section class="start" id="start">
+  <h2>Start your cloud</h2>
+  <ol>
+    <li><h3>Install it on your laptop</h3><p>Download the Windows installer from GitHub. You need to be signed in there. Windows will ask you to confirm, because the app isn’t signed.</p></li>
+    <li><h3>Choose what it lends</h3><p>Pick “Start my cloud on this computer”, then decide how much storage to share.</p></li>
+    <li><h3>Scan to add a phone</h3><p>Open Devices, then Add a device. The code works once, for ten minutes.</p></li>
+  </ol>
+  <p class="go">
+    <a class="button" href="https://github.com/001PrakharBhardwaj/PocketCloud/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess">Get the Windows installer</a>
+    <a href="https://github.com/001PrakharBhardwaj/PocketCloud/blob/main/docs/try-it-on-your-devices.md">Read the full setup guide</a>
+  </p>
+  <p class="fine">Free. The Android app isn’t available to download yet.</p>
+</section>
+
+<footer>
+  <p><a href="#top">Back to the top</a><a href="https://github.com/001PrakharBhardwaj/PocketCloud">Source on GitHub</a></p>
+  <div class="mark" aria-hidden="true"><b>pocket</b><b>cloud</b></div>
+</footer>
+<script type="module" src="scene.js"></script>
+</body>
+</html>
