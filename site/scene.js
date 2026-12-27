@@ -7,6 +7,7 @@ const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const stage = $('.stage'), canvas = $('#scene'), mark = $('.stage .mark'), night = $('.night');
 const chapters = [...document.querySelectorAll('.chapter')], texts = chapters.map(c => c.firstElementChild);
 const radios = [...document.querySelectorAll('input[name=home]')];
+const narrow = matchMedia('(max-width:760px),(max-aspect-ratio:1/1)');
 const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
 const mix = (a, b, t) => a + (b - a) * t;
 const ease = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
@@ -22,17 +23,44 @@ function keepOn(i) { home = i; radios[i].checked = true; $('#asleep').textConten
 radios.forEach((r, i) => r.addEventListener('change', () => keepOn(i)));
 keepOn(Math.max(0, radios.findIndex(r => r.checked)));
 
-// Reading position: holds still while a chapter's text is pinned, then moves to the next.
+// The storage slider among the setup steps.
+const lend = $('#lend'), lent = () => {
+  $('#lent').textContent = `${lend.value} GB`; $('#room').textContent = `Room for about ${(lend.value * 250).toLocaleString('en')} photos of 4 MB`;
+  lend.style.setProperty('--at', `${(lend.value - lend.min) / (lend.max - lend.min) * 100}%`);
+};
+lend.addEventListener('input', lent); lent();
+
+// The words move onto the stage, so they fade in place instead of sliding over the devices.
+// (Without this script they stay in their chapters and scroll like any page.)
+const words = document.createElement('div'); words.className = 'words'; stage.append(words);
+texts.forEach((t, i) => {
+  t.classList.add(...[...chapters[i].classList].filter(c => c !== 'chapter')); words.append(t);
+  // Reached with the keyboard: scroll to the chapter it belongs to.
+  t.addEventListener('focusin', () => { if (Math.abs(position() - i) > .3) scrollTo({ top: chapters[i].offsetTop + 2, behavior: 'instant' }); });
+});
+
+// The small menu shows between the first screen and the setup steps.
+const float = $('.float');
+function menu() {
+  const on = scrollY > stage.offsetHeight && $('#start').getBoundingClientRect().top > innerHeight * .5;
+  float.classList.toggle('show', on); float.inert = !on;
+}
+addEventListener('scroll', menu, { passive: true }); menu();
+
+// Reading position: holds still for part of each chapter, then moves to the next.
 function position() {
   const y = scrollY, vh = stage.offsetHeight;
   for (let i = 0; i < chapters.length - 1; i++) {
     const top = chapters[i].offsetTop, h = chapters[i].offsetHeight;
-    if (y < top + h) return i + clamp((y - top - (h - vh)) / vh);
+    if (y < top + h) return i + clamp(((y - top) / h - .3) / .7);
   }
   return chapters.length - 1;
 }
 function page(p) {
-  texts.forEach((t, i) => { t.style.opacity = clamp(1.5 - Math.abs(p - i) * 3.2); });
+  texts.forEach((t, i) => {
+    const d = p - i, o = clamp(1.45 - Math.abs(d) * (narrow.matches ? 5.4 : 3.4)); // on phones the words share the space the cloud passes through
+    t.style.opacity = o; t.style.transform = `translateY(${-d * 70}px)`; t.classList.toggle('on', o > .5);
+  });
   mark.style.opacity = clamp(1 - p * 1.8);
   mark.style.transform = `translateY(${-p * 40}%)`;
   night.style.opacity = ease(2.35, 2.95, p) * (1 - ease(3.2, 3.9, p));
@@ -167,10 +195,10 @@ function start() {
   const at = new T.Vector3(), goal = new T.Vector3(), from = new T.Vector3(); let hop = 1, was = home, tone = 1;
 
   // Size, pointer, drag
-  let W = 0, H = 0, tall = false;
+  let W = 0, H = 0, tall = false, sharp = 2, slow = 0, count = 0;
   function fit() {
-    W = stage.clientWidth; H = stage.clientHeight; const a = W / H; tall = matchMedia('(max-width:760px),(max-aspect-ratio:1/1)').matches;
-    gl.setPixelRatio(Math.min(devicePixelRatio, 2)); gl.setSize(W, H, false); cam.aspect = a;
+    W = stage.clientWidth; H = stage.clientHeight; const a = W / H; tall = narrow.matches;
+    gl.setPixelRatio(Math.min(devicePixelRatio, sharp)); gl.setSize(W, H, false); cam.aspect = a;
     cam.position.z = Math.max(14, (tall ? 5.5 : 12.4) / (2 * Math.tan(Math.PI / 12) * a)); cam.updateProjectionMatrix();
   }
   let yaw = 0, spin = 0, drag = null, mx = 0, my = 0, lx = 0, ly = 0;
@@ -188,6 +216,8 @@ function start() {
 
   let p = position(), last = 0, born = 0, seen = true;
   function frame(now) {
+    // On a device that can't keep up (under about 40 frames a second), draw fewer pixels.
+    if (last && now - last < 250) { slow += now - last; if (++count === 45) { if (slow / count > 25 && sharp > 1) { sharp = sharp > 1.5 ? 1.5 : 1; fit(); } slow = count = 0; } }
     const dt = Math.min((now - last) / 1000 || .016, .05); last = now; born ||= now;
     const k = still ? 1 : 1 - Math.exp(-dt * 9);
     p = Math.abs(position() - p) < .0005 ? position() : mix(p, position(), k); page(p);
@@ -195,7 +225,7 @@ function start() {
     lx = mix(lx, still ? 0 : mx, k * .5); ly = mix(ly, still ? 0 : my, k * .5);
     if (!drag) { yaw += spin; spin *= .94; yaw -= Math.round(yaw / (2 * Math.PI)) * 2 * Math.PI; yaw *= 1 - (.5 + ease(0, .6, p) * 6) * dt; }
 
-    const closing = ease(3.1, 3.95, p), open = ease(.12, .95, p) * (1 - closing), gone = ease(1.15, 1.8, p) * (1 - ease(3.02, 3.7, p)), side = ease(.1, .9, p);
+    const closing = ease(3.1, 3.95, p), open = ease(.12, .95, p) * (1 - closing), gone = ease(1.15, 1.8, p) * (1 - ease(3.07, 3.45, p)), side = ease(.1, .9, p);
     rig.position.set(tall ? 0 : side * 2.55, tall ? mix(-.75, 1.75, side) : mix(-.42, 0, side), 0);
 
     const out = open * .85 + gone * 4.4, size = mix(mix(tall ? 1.18 : 1.62, .86, side), tall ? 1.05 : 1.2, closing);
@@ -204,13 +234,13 @@ function start() {
     const turn = -.42 + yaw + lx * .55 + Math.sin(t * .6) * .05 + (1 - intro) * -2.6 + closing * .84;
     lid.rotation.set(open * -.22, turn, open * .1); tray.rotation.y = turn;
     // Apart along the screen's own up, so both halves stay in view.
-    const c = Math.cos(cloud.rotation.x), s = Math.sin(cloud.rotation.x), up = out * 2.45 / size, down = -out * 2.35 / size;
+    const c = Math.cos(cloud.rotation.x), s = Math.sin(cloud.rotation.x), up = out * (tall ? 2 : 2.45) / size, down = -out * 2.35 / size;
     lid.position.set(0, up * c, -up * s); tray.position.set(0, down * c, -down * s);
     lid.position.y += Math.sin(t * 1.2) * .04 * open;
 
-    const show = ease(.32, .98, p) * (1 - ease(3.02, 3.62, p)), sleep = ease(2.3, 2.85, p) * (1 - ease(3, 3.25, p));
+    const show = ease(.32, .98, p) * (1 - ease(3.2, 3.72, p)), sleep = ease(2.3, 2.85, p) * (1 - ease(3, 3.25, p));
     devices.forEach((d, i) => {
-      const e = ease(i * .1, .8 + i * .1, show), big = 1 + .12 * gone * (tall ? 0 : 1);
+      const e = ease(i * .1, .8 + i * .1, show), big = 1 + .2 * gone * (tall ? 0 : 1);
       d.w.visible = e > .01; d.w.scale.setScalar(mix(.15, big, e));
       d.w.position.set(d.at[0] * e * big, mix(-.9 * open, d.at[1] * big, e) + Math.sin(t * 1.1 + i * 1.7) * .045 * e, d.at[2] * e);
       d.w.rotation.set(d.turn[0] + ly * .25, d.turn[1] + lx * .5 + (1 - e) * 2.4, 0);
@@ -218,11 +248,11 @@ function start() {
     hinge.rotation.x = mix(-.2, 1.55, sleep); lcd.visible = sleep < .8;
     if (was !== home) { was = home; from.copy(at); hop = 0; }
     hop = still ? 1 : Math.min(1, hop + dt / .75);
-    const d = devices[home], big = 1 + .12 * gone * (tall ? 0 : 1), h = 1 - Math.pow(1 - hop, 3);
+    const d = devices[home], big = 1 + .2 * gone * (tall ? 0 : 1), h = 1 - Math.pow(1 - hop, 3);
     goal.set(d.at[0] * big, d.at[1] * big + (home ? d.top : mix(d.top, .75, sleep)) * big, d.at[2] + (home ? .15 : mix(.1, .9, sleep)));
     if (hop < 1) { at.lerpVectors(from, goal, h); at.y += Math.sin(h * Math.PI) * .55; at.z += Math.sin(h * Math.PI) * .6; } else at.copy(goal);
-    const pop = ease(1.35, 1.85, p) * (1 - ease(3.02, 3.4, p));
-    photo.visible = pop > .01; photo.scale.setScalar(pop); photo.position.copy(at); photo.position.y += Math.sin(t * 1.5) * .04;
+    const pop = ease(1.35, 1.85, p) * (1 - ease(3.1, 3.4, p));
+    photo.visible = pop > .01; photo.scale.setScalar(pop); photo.position.lerpVectors(d.w.position, at, pop); photo.position.y += Math.sin(t * 1.5) * .04;
     photo.rotation.set(ly * .3, lx * .6 + Math.sin(t * .8) * .12 + h * Math.PI * 2, -.06);
     tone = mix(tone, home === 0 && sleep > .5 ? .28 : 1, k); print.material.color.setScalar(tone);
 
